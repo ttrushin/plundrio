@@ -138,6 +138,24 @@ func TestExtractCategory(t *testing.T) {
 			want:        "media/tv",
 		},
 		{
+			name:        "escaping downloadDir is rejected",
+			targetDir:   "/downloads",
+			downloadDir: "/etc",
+			want:        "",
+		},
+		{
+			name:        "parent of targetDir is rejected",
+			targetDir:   "/downloads/complete",
+			downloadDir: "/downloads",
+			want:        "",
+		},
+		{
+			name:        "sibling escaping targetDir is rejected",
+			targetDir:   "/downloads",
+			downloadDir: "/downloads2/tv",
+			want:        "",
+		},
+		{
 			name:        "trailing slash on downloadDir",
 			targetDir:   "/downloads",
 			downloadDir: "/downloads/tv/",
