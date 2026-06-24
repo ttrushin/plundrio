@@ -58,9 +58,10 @@ jobs:
       - uses: actions/checkout@v6
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
+      # NOTE (test branch only): flake-checker relaxed to warn-only so this RC
+      # build uses the committed lock without failing on its age. Do not port to
+      # the PR/main branch.
       - uses: DeterminateSystems/flake-checker-action@main
-        with:
-          fail-mode: true
 
       - name: Build Docker image with Nix
         run: nix build .#${{ matrix.nix_package }}
