@@ -71,6 +71,7 @@ var runCmd = &cobra.Command{
 		// PLDR_USE_CATEGORIES_* env vars, and config-file keys all resolve.
 		useCategoriesTarget := viper.GetBool("use-categories-target")
 		useCategoriesPutio := viper.GetBool("use-categories-putio")
+		stopTransferWhenComplete := viper.GetBool("stop-transfer-when-complete")
 		downloadStartWindow := config.DownloadStartWindowConfig{
 			Enabled: viper.GetBool("download_start_window.enabled"),
 			Start:   viper.GetString("download_start_window.start"),
@@ -84,6 +85,7 @@ var runCmd = &cobra.Command{
 			Int("workers", workerCount).
 			Bool("use_categories_target", useCategoriesTarget).
 			Bool("use_categories_putio", useCategoriesPutio).
+			Bool("stop_transfer_when_complete", stopTransferWhenComplete).
 			Bool("download_start_window_enabled", downloadStartWindow.Enabled).
 			Str("download_start_window_start", downloadStartWindow.Start).
 			Str("download_start_window_end", downloadStartWindow.End).
@@ -117,14 +119,15 @@ var runCmd = &cobra.Command{
 
 		// Initialize configuration
 		cfg := &config.Config{
-			TargetDir:           targetDir,
-			PutioFolder:         putioFolder,
-			OAuthToken:          oauthToken,
-			ListenAddr:          listenAddr,
-			WorkerCount:         workerCount,
-			UseCategoriesTarget: useCategoriesTarget,
-			UseCategoriesPutio:  useCategoriesPutio,
-			DownloadStartWindow: downloadStartWindow,
+			TargetDir:                targetDir,
+			PutioFolder:              putioFolder,
+			OAuthToken:               oauthToken,
+			ListenAddr:               listenAddr,
+			WorkerCount:              workerCount,
+			UseCategoriesTarget:      useCategoriesTarget,
+			UseCategoriesPutio:       useCategoriesPutio,
+			StopTransferWhenComplete: stopTransferWhenComplete,
+			DownloadStartWindow:      downloadStartWindow,
 		}
 
 		if err := download.ValidateStartWindow(cfg.DownloadStartWindow); err != nil {
@@ -205,6 +208,7 @@ listen: ":9091"							# Transmission RPC server address
 workers: 4									# Number of download workers
 use-categories-target: false # Put local downloads into per-category subfolders (e.g. <target>/tv)
 use-categories-putio: false  # Create per-category subfolders on Put.io (e.g. <folder>/tv)
+stop-transfer-when-complete: false # Report finished once downloaded so *arr imports & removes the item
 download_start_window:       # Optional local download start window
   enabled: false
   start: "23:00"
@@ -214,6 +218,7 @@ log_level: "info"					  # Log level (trace,debug,info,warn,error,fatal,panic,non
 # Environment variables:
 # PLDR_TARGET, PLDR_FOLDER, PLDR_TOKEN, PLDR_LISTEN, PLDR_WORKERS,
 # PLDR_USE_CATEGORIES_TARGET, PLDR_USE_CATEGORIES_PUTIO,
+# PLDR_STOP_TRANSFER_WHEN_COMPLETE,
 # PLDR_DOWNLOAD_START_WINDOW_ENABLED, PLDR_DOWNLOAD_START_WINDOW_START,
 # PLDR_DOWNLOAD_START_WINDOW_END, PLDR_LOG_LEVEL
 `
@@ -318,6 +323,7 @@ func init() {
 	runCmd.Flags().IntP("workers", "w", 4, "Number of workers")
 	runCmd.Flags().Bool("use-categories-target", false, "Place local downloads into per-category subfolders of the target directory (based on the *arr download-dir)")
 	runCmd.Flags().Bool("use-categories-putio", false, "Create per-category subfolders under the Put.io folder and upload transfers into them")
+	runCmd.Flags().Bool("stop-transfer-when-complete", false, "Report a transfer as stopped/finished to the *arr client once its local download completes, so it imports and removes the item")
 	runCmd.Flags().String("log-level", "", "Log level (trace,debug,info,warn,error,fatal,none,pretty)")
 
 	rootCmd.AddCommand(runCmd)

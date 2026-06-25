@@ -59,16 +59,22 @@ func (m *mockPutioClient) DeleteTransfer(ctx context.Context, transferID int64) 
 // mockDownloadService records category bookkeeping made by the RPC server.
 type mockDownloadService struct {
 	categories map[int64]string
+	transfers  []*putio.Transfer
+	contexts   map[int64]*download.TransferContext
 }
 
 func newMockDownloadService() *mockDownloadService {
-	return &mockDownloadService{categories: make(map[int64]string)}
+	return &mockDownloadService{
+		categories: make(map[int64]string),
+		contexts:   make(map[int64]*download.TransferContext),
+	}
 }
 
-func (d *mockDownloadService) GetTransfers() []*putio.Transfer { return nil }
+func (d *mockDownloadService) GetTransfers() []*putio.Transfer { return d.transfers }
 
 func (d *mockDownloadService) GetTransferContext(transferID int64) (*download.TransferContext, bool) {
-	return nil, false
+	ctx, ok := d.contexts[transferID]
+	return ctx, ok
 }
 
 func (d *mockDownloadService) SetCategory(transferID int64, category string) {

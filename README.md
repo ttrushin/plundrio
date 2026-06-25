@@ -240,6 +240,7 @@ listen: ":9091"                # Transmission RPC server address
 workers: 4                     # Number of download workers
 use-categories-target: false   # Put local downloads into per-category subfolders (e.g. <target>/tv)
 use-categories-putio: false    # Create per-category subfolders on put.io (e.g. <folder>/tv)
+stop-transfer-when-complete: false # Report a transfer finished once downloaded so *arr imports & removes it
 download_start_window:         # Optional local download start window
   enabled: false
   start: "23:00"
@@ -258,6 +259,14 @@ By default plundrio places every download directly in the target directory and a
 
 The two flags are independent — enable either or both. Both default to `false`, preserving the previous flat behavior.
 
+#### Signalling completion to *arr
+
+By default, once a transfer has finished downloading locally plundrio keeps reporting it as *seeding* to the *arr client. Some *arr setups wait on that state and won't move on to importing/removing the item promptly.
+
+- **`stop-transfer-when-complete`** (`PLDR_STOP_TRANSFER_WHEN_COMPLETE`): once the local download is complete, report the transfer to the *arr client as **stopped** and **finished** (with its seed goal already met). This tells the *arr app the item is ready to import and safe to remove, so it issues a removal — at which point plundrio cleans up the put.io transfer. Defaults to `false` (the historical seeding behaviour).
+
+This is purely about how completion is reported back to the *arr client; the local files in your target directory are only removed if the *arr app explicitly requests it on removal.
+
 2. **Command-line flags** (see full list with `plundrio run --help`)
 
 3. **Environment variables** (prefixed with `PLDR_`):
@@ -270,6 +279,7 @@ export PLDR_LISTEN=:9091
 export PLDR_WORKERS=4
 export PLDR_USE_CATEGORIES_TARGET=true
 export PLDR_USE_CATEGORIES_PUTIO=true
+export PLDR_STOP_TRANSFER_WHEN_COMPLETE=true
 export PLDR_DOWNLOAD_START_WINDOW_ENABLED=true
 export PLDR_DOWNLOAD_START_WINDOW_START=23:00
 export PLDR_DOWNLOAD_START_WINDOW_END=05:00

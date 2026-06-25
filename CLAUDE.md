@@ -37,7 +37,7 @@ go build ./cmd/plundrio && ./plundrio run --help
 ```
 cmd/plundrio/main.go    Entry point, CLI (cobra + viper), wires everything together
 internal/
-  config/               Config struct (TargetDir, FolderID, OAuthToken, ListenAddr, WorkerCount, UseCategoriesTarget, UseCategoriesPutio)
+  config/               Config struct (TargetDir, FolderID, OAuthToken, ListenAddr, WorkerCount, UseCategoriesTarget, UseCategoriesPutio, StopTransferWhenComplete)
   api/                  Put.io API client wrapper (uploads, transfers, files, auth)
   server/               Transmission RPC server (HTTP on :9091)
   download/             Download manager, transfer coordinator, worker pool
@@ -68,6 +68,8 @@ Progress is split 50/50: put.io download (0-50%) + local download (50-100%). Thi
 ### Transfer Lifecycle States
 
 `TransferLifecycleState` in `types.go`: Initial -> Downloading -> Completed -> Processed (or Failed/Cancelled). The "Processed" state means files are downloaded and put.io source cleaned up; the transfer record stays for *arr to query until `torrent-remove`.
+
+By default a `Processed` transfer is reported to *arr as seeding (`status=6`). With `StopTransferWhenComplete` enabled, `calculateProgress` (`progress.go`) instead reports it as stopped+finished (`status=0`, `isFinished=true`, `seedRatioMode=1`, `seedRatioLimit=0`) so the *arr client imports and sends `torrent-remove`; `handleTorrentRemove`'s `DeleteTransfer` call is put.io's `Transfers.Cancel`, which stops any seeding and removes the transfer in one call. `handleTorrentGet` also always returns `fileCount`/`file-count`, `labels` (the stored category), and `secondsSeeding`.
 
 ### Key Types
 

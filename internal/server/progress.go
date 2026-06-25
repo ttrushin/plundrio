@@ -23,6 +23,11 @@ type progressInput struct {
 
 	// Local side (nil when no transfer context exists)
 	TransferCtx *download.TransferContext
+
+	// StopWhenComplete, when true, causes a fully-processed transfer to be
+	// reported as stopped+finished (rather than seeding), signalling the *arr
+	// client that the item is ready to import and remove.
+	StopWhenComplete bool
 }
 
 // progressResult contains the calculated progress values.
@@ -30,6 +35,7 @@ type progressResult struct {
 	PercentDone   float64   // 0.0–1.0
 	Status        int       // Transmission status code
 	LeftUntilDone int64     // bytes remaining
+	Finished      bool      // true when the transfer is complete and reported as stopped
 	LocalETA      time.Time // local ETA override (zero if not applicable)
 	LocalSpeed    float64   // local download speed override in bytes/sec (0 if not applicable)
 }
@@ -101,11 +107,21 @@ func calculateProgressWithContext(in progressInput) progressResult {
 	}
 
 	var status int
+	var finished bool
 	switch state {
 	case download.TransferLifecycleProcessed:
 		percentDone = 1.0
 		leftUntilDone = 0
-		status = trStatusSeed
+		// The local download is finished and the put.io source has been cleaned
+		// up. When configured, report the transfer as stopped+finished so the
+		// *arr client imports it and sends a torrent-remove; otherwise keep
+		// reporting it as seeding (the historical behaviour).
+		if in.StopWhenComplete {
+			status = trStatusStopped
+			finished = true
+		} else {
+			status = trStatusSeed
+		}
 	case download.TransferLifecycleCompleted:
 		status = mapPutioStatusValue(in.PutioStatus)
 	default:
@@ -116,6 +132,7 @@ func calculateProgressWithContext(in progressInput) progressResult {
 		PercentDone:   percentDone,
 		Status:        status,
 		LeftUntilDone: leftUntilDone,
+		Finished:      finished,
 	}
 
 	if !localETA.IsZero() {

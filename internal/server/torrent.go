@@ -250,6 +250,7 @@ func (s *Server) handleTorrentGet(_ context.Context, args json.RawMessage) (inte
 			PutioStatus:      t.Status,
 			PutioSize:        t.Size,
 			TransferCtx:      transferCtx,
+			StopWhenComplete: s.cfg.StopTransferWhenComplete,
 		})
 
 		percentDone := prog.PercentDone
@@ -275,7 +276,29 @@ func (s *Server) handleTorrentGet(_ context.Context, args json.RawMessage) (inte
 			Float64("percent_done", percentDone*100).
 			Int64("left_until_done", leftUntilDone).
 			Int("status", status).
+			Bool("finished", prog.Finished).
 			Msg("Calculated progress")
+
+		// When a transfer is reported as finished, advertise a seed ratio goal
+		// that is already met (mode 1 = honor seedRatioLimit, limit 0) so the
+		// *arr client treats seeding as complete.
+		seedRatioMode := 0 // 0 = use global settings
+		seedRatioLimit := 0.0
+		if prog.Finished {
+			seedRatioMode = 1
+		}
+
+		// File count comes from the locally-tracked transfer when available.
+		fileCount := 0
+		if transferCtx != nil {
+			fileCount = int(transferCtx.TotalFiles)
+		}
+
+		// Echo the stored category back as a label so *arr can correlate the item.
+		labels := []string{}
+		if category := s.dlService.GetCategory(t.ID); category != "" {
+			labels = append(labels, category)
+		}
 
 		torrentInfo := map[string]interface{}{
 			"id":             t.ID,
@@ -283,6 +306,9 @@ func (s *Server) handleTorrentGet(_ context.Context, args json.RawMessage) (inte
 			"name":           t.Name,
 			"eta":            eta,
 			"status":         status,
+			"isFinished":     prog.Finished,
+			"seedRatioMode":  seedRatioMode,
+			"seedRatioLimit": seedRatioLimit,
 			"downloadDir":    filepath.Join(s.cfg.TargetDir, s.localCategory(t.ID)),
 			"totalSize":      t.Size,
 			"leftUntilDone":  leftUntilDone,
@@ -291,6 +317,10 @@ func (s *Server) handleTorrentGet(_ context.Context, args json.RawMessage) (inte
 			"percentDone":    percentDone,
 			"rateDownload":   rateDownload,
 			"rateUpload":     t.UploadSpeed,
+			"secondsSeeding": t.SecondsSeeding,
+			"fileCount":      fileCount,
+			"file-count":     fileCount,
+			"labels":         labels,
 			"uploadRatio": func() float64 {
 				if t.Size > 0 {
 					return float64(t.Uploaded) / float64(t.Size)
@@ -375,6 +405,15 @@ func (s *Server) handleTorrentRemove(ctx context.Context, args json.RawMessage) 
 				Msg("Failed to delete transfer files")
 		}
 
+		// DeleteTransfer cancels the put.io transfer, which both stops any
+		// in-progress seeding and removes the transfer record in a single call.
+		if transfer.Status == "SEEDING" {
+			log.Info("rpc").
+				Str("operation", "torrent-remove").
+				Str("hash", hash).
+				Int64("transfer_id", transfer.ID).
+				Msg("Cancelling transfer that is still seeding on put.io")
+		}
 		if err := s.client.DeleteTransfer(ctx, transfer.ID); err != nil {
 			log.Error("rpc").
 				Str("operation", "torrent-remove").

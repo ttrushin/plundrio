@@ -254,3 +254,64 @@ func TestCalculateProgress(t *testing.T) {
 		})
 	}
 }
+
+func TestCalculateProgress_StopWhenComplete(t *testing.T) {
+	tests := []struct {
+		name             string
+		state            download.TransferLifecycleState
+		stopWhenComplete bool
+		wantStatus       int
+		wantFinished     bool
+	}{
+		{
+			name:             "processed + stop-when-complete reports stopped+finished",
+			state:            download.TransferLifecycleProcessed,
+			stopWhenComplete: true,
+			wantStatus:       trStatusStopped,
+			wantFinished:     true,
+		},
+		{
+			name:             "processed without flag keeps seeding (default behaviour)",
+			state:            download.TransferLifecycleProcessed,
+			stopWhenComplete: false,
+			wantStatus:       trStatusSeed,
+			wantFinished:     false,
+		},
+		{
+			name:             "completed (not yet processed) is unaffected by the flag",
+			state:            download.TransferLifecycleCompleted,
+			stopWhenComplete: true,
+			wantStatus:       trStatusSeed, // maps from COMPLETED put.io status
+			wantFinished:     false,
+		},
+		{
+			name:             "still downloading is unaffected by the flag",
+			state:            download.TransferLifecycleDownloading,
+			stopWhenComplete: true,
+			wantStatus:       trStatusDownload,
+			wantFinished:     false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := calculateProgress(progressInput{
+				PutioPercentDone: 100,
+				PutioStatus:      "COMPLETED",
+				PutioSize:        1000,
+				TransferCtx:      newTestTransferCtx(tt.state, 2, 2, 1000, 1000),
+				StopWhenComplete: tt.stopWhenComplete,
+			})
+
+			if got.Status != tt.wantStatus {
+				t.Errorf("Status = %d, want %d", got.Status, tt.wantStatus)
+			}
+			if got.Finished != tt.wantFinished {
+				t.Errorf("Finished = %v, want %v", got.Finished, tt.wantFinished)
+			}
+			if tt.wantFinished && got.PercentDone != 1.0 {
+				t.Errorf("PercentDone = %f, want 1.0 for finished transfer", got.PercentDone)
+			}
+		})
+	}
+}

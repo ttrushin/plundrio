@@ -43,4 +43,12 @@ type Config struct {
 	// uploads into "<folder>/tv"). When false (the default), all transfers are
 	// added directly to the configured folder.
 	UseCategoriesPutio bool
+
+	// StopTransferWhenComplete, when true, reports a transfer as stopped and
+	// finished to the *arr client once its local download has completed, instead
+	// of leaving it reported as seeding. This signals the *arr app that the item
+	// is ready to import and can be removed, prompting it to send a
+	// torrent-remove (which cleans up the put.io transfer). When false (the
+	// default), completed transfers continue to be reported as seeding.
+	StopTransferWhenComplete bool
 }
