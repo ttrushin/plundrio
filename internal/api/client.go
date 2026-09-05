@@ -5,6 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 
 	"github.com/elsbrock/go-putio"
 	"golang.org/x/oauth2"
@@ -121,12 +125,51 @@ func (c *Client) GetDownloadURL(ctx context.Context, fileID int64) (string, erro
 	return url, nil
 }
 
-// DeleteTransfer removes a transfer from Put.io
+// DeleteTransfer takes a transfer off Put.io's transfer list for good.
+//
+// Cancelling is not enough, and that is the whole point of this function.
+// put.io's cancel stops a transfer that is still running; one that has
+// already finished — including one still seeding — survives the call as
+// COMPLETED. plundrio mirrors that list, so a cancelled-but-not-removed
+// transfer went on being reported to the *arr for days after its file had
+// been imported and deleted. Only transfers/remove clears the record.
+//
+// Cancel still runs first so a live transfer stops before it is forgotten.
+// Neither call touches the downloaded file; DeleteFile does that.
 func (c *Client) DeleteTransfer(ctx context.Context, transferID int64) error {
-	if err := c.client.Transfers.Cancel(ctx, transferID); err != nil {
-		return fmt.Errorf("cancel transfer: %w", err)
+	// DANGER: put.io's remove takes a LIST of transfer ids, and an empty
+	// list is unscoped. Only ever send one explicit, verified id.
+	if transferID <= 0 {
+		return fmt.Errorf("refusing to delete transfer with non-positive id %d", transferID)
 	}
+
+	cancelErr := c.client.Transfers.Cancel(ctx, transferID)
+	if err := c.removeTransfer(ctx, transferID); err != nil {
+		if cancelErr != nil {
+			return fmt.Errorf("cancel transfer: %w (remove also failed: %v)", cancelErr, err)
+		}
+		return fmt.Errorf("remove transfer: %w", err)
+	}
+	// The record is gone, which is the outcome that matters. A cancel error
+	// only counts when the remove failed too, and it did not.
 	return nil
+}
+
+// removeTransfer clears one transfer record. go-putio carries no binding for
+// put.io's transfers/remove, so the request is built the way the library
+// builds its own Cancel.
+func (c *Client) removeTransfer(ctx context.Context, transferID int64) error {
+	params := url.Values{}
+	params.Set("transfer_ids", strconv.FormatInt(transferID, 10))
+
+	req, err := c.client.NewRequest(ctx, http.MethodPost, "/v2/transfers/remove", strings.NewReader(params.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	_, err = c.client.Do(req, &struct{}{}) // nolint:bodyclose
+	return err
 }
 
 // GetFiles gets the contents of a folder

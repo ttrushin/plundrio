@@ -703,6 +703,10 @@ func (s *Server) handleTorrentRemove(ctx context.Context, args json.RawMessage) 
 			}
 		}
 
+		// DeleteTransfer stops any in-progress seeding AND clears the record
+		// off put.io's transfer list. Both halves matter: a cancel on its own
+		// leaves a finished transfer sitting there as COMPLETED, and this
+		// server would go on reporting it to the *arr.
 		const maxRemovalAttempts = 3
 		var removalErr error
 		for attempt := 0; attempt < maxRemovalAttempts; attempt++ {
