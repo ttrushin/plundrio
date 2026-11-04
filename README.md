@@ -63,8 +63,11 @@ What it adds to upstream v0.11.3:
   finished transfer on the list as COMPLETED, and plundrio would go on
   reporting it; `DeleteTransfer` cancels and then calls `transfers/remove`
   for that one id.
-- **More transient errors are retried**: io.EOF, TLS handshake timeouts,
-  DNS failures, a server closing an idle connection, HTTP/2 stream errors.
+- **More transient errors are retried**: put.io's API answering 429 or
+  5xx, HTTP timeouts (a context deadline, which only an HTTP timeout
+  raises here), io.EOF, TLS handshake timeouts, DNS failures, a server
+  closing an idle connection, HTTP/2 stream errors. A cancel (shutdown or
+  removal) never is.
 
 The Go module path stays `github.com/elsbrock/plundrio`, so upstream's
 changes keep applying cleanly.
