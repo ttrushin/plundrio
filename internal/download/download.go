@@ -298,9 +298,13 @@ func (m *Manager) scheduleDownloadRetry(job downloadJob, err error) bool {
 		Err(err).
 		Msg("Scheduling failed local download for retry")
 
+	// The wait counts as part of the download for stall reporting, so a file
+	// that keeps hanging reads stalled through its retry delays too.
+	transferCtx.RetryScheduled()
 	m.workerWg.Add(1)
 	go func() {
 		defer m.workerWg.Done()
+		defer transferCtx.RetryDone()
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 

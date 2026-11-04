@@ -1,6 +1,7 @@
 package download
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -213,6 +214,27 @@ func TestStalledMeansAWorkerHearsNothing(t *testing.T) {
 		t.Error("no worker holds a file any more, yet stalled")
 	}
 
+	// A download that keeps hanging: each attempt ends and a new one starts,
+	// with a retry delay between rounds. Silence counts from the first
+	// attempt, and the delay is part of the stall.
+	hang := NewTransferContext(1, 1, TransferLifecycleDownloading)
+	hang.SetTotalSize(100)
+	hang.BeginFile(long)
+	hang.RetryScheduled()
+	hang.EndFile()
+	if !hang.IsStalled() {
+		t.Error("a hanging file waiting out a retry delay is not stalled")
+	}
+	hang.RetryDone()
+	hang.BeginFile(time.Now())
+	if !hang.IsStalled() {
+		t.Error("a new attempt on a file silent since long ago restarted the stall clock")
+	}
+	hang.MarkProgress(time.Now())
+	if hang.IsStalled() {
+		t.Error("bytes arrived, yet stalled")
+	}
+
 	done := NewTransferContext(1, 1, TransferLifecycleDownloading)
 	done.SetTotalSize(100)
 	done.AddDownloadedBytes(100)
@@ -247,5 +269,32 @@ func TestDownloadHoldsAWorker(t *testing.T) {
 	defer transferCtx.mu.RUnlock()
 	if transferCtx.workers != 0 {
 		t.Errorf("workers = %d after the download returned, want 0", transferCtx.workers)
+	}
+}
+
+// TestScheduledRetryCountsAsActive: while a failed file waits out its retry
+// delay, the transfer counts as active for stall reporting, and stops
+// counting once the wait ends.
+func TestScheduledRetryCountsAsActive(t *testing.T) {
+	m := newDownloadManager(t, "http://127.0.0.1:1")
+	transferCtx := startTransfer(t, m, 100)
+	m.downloadRetryDelay = func(int) (time.Duration, bool) { return 20 * tickInterval, true }
+
+	if !m.scheduleDownloadRetry(downloadJob{FileID: 10, Name: "movie.mkv", TransferID: 1}, errors.New("connection reset")) {
+		t.Fatal("retry was not scheduled")
+	}
+	transferCtx.mu.RLock()
+	pending := transferCtx.retriesPending
+	transferCtx.mu.RUnlock()
+	if pending != 1 {
+		t.Fatalf("retriesPending = %d while waiting, want 1", pending)
+	}
+	m.cancel()
+	close(m.stopChan)
+	m.workerWg.Wait()
+	transferCtx.mu.RLock()
+	defer transferCtx.mu.RUnlock()
+	if transferCtx.retriesPending != 0 {
+		t.Errorf("retriesPending = %d after the wait ended, want 0", transferCtx.retriesPending)
 	}
 }

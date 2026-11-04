@@ -106,14 +106,19 @@ type TransferContext struct {
 	// rate window needs a moment of history before it can report anything.
 	lastProgressAt time.Time
 	// workers is how many of this transfer's files a worker is downloading
-	// right now, and workingSince when that count last rose from zero. A
-	// transfer whose files only wait in the queue is not stalled.
-	workers      int32
-	workingSince time.Time
-	state        TransferLifecycleState
-	err          error
-	review       *transferReview // original identity retained if durable publication fails
-	mu           sync.RWMutex
+	// right now, and retriesPending how many failed files wait out a retry
+	// delay. Either makes silence a stall; a transfer whose files only wait
+	// in the queue is not stalled. silentSince is when a worker first took a
+	// file after the last byte arrived, and survives the attempts and retry
+	// rounds of a download that keeps hanging, so a persistent hang reads
+	// stalled for as long as it lasts rather than for a minute per attempt.
+	workers        int32
+	retriesPending int32
+	silentSince    time.Time
+	state          TransferLifecycleState
+	err            error
+	review         *transferReview // original identity retained if durable publication fails
+	mu             sync.RWMutex
 }
 
 // NewTransferContext creates a TransferContext for use in tests or cross-package setup.
@@ -145,6 +150,7 @@ func (tc *TransferContext) MarkProgress(at time.Time) {
 	if at.After(tc.lastProgressAt) {
 		tc.lastProgressAt = at
 	}
+	tc.silentSince = time.Time{}
 	tc.mu.Unlock()
 }
 
@@ -176,10 +182,27 @@ func (tc *TransferContext) GetReportedDownloaded() int64 {
 // transfer's files. Pair every call with EndFile.
 func (tc *TransferContext) BeginFile(at time.Time) {
 	tc.mu.Lock()
-	if tc.workers == 0 {
-		tc.workingSince = at
+	if tc.silentSince.IsZero() {
+		tc.silentSince = at
 	}
 	tc.workers++
+	tc.mu.Unlock()
+}
+
+// RetryScheduled records that a failed file waits out a retry delay, and
+// RetryDone that the wait is over. Pair every call.
+func (tc *TransferContext) RetryScheduled() {
+	tc.mu.Lock()
+	tc.retriesPending++
+	tc.mu.Unlock()
+}
+
+// RetryDone ends a wait RetryScheduled started.
+func (tc *TransferContext) RetryDone() {
+	tc.mu.Lock()
+	if tc.retriesPending > 0 {
+		tc.retriesPending--
+	}
 	tc.mu.Unlock()
 }
 
@@ -194,8 +217,8 @@ func (tc *TransferContext) EndFile() {
 }
 
 // IsStalled reports whether a worker is downloading one of this transfer's
-// files and no byte has arrived for longer than StallAfter, measured from the
-// later of that worker starting and the last byte.
+// files, or one waits out a retry delay, and no byte has arrived for longer
+// than StallAfter since a worker first took a file after the last byte.
 //
 // Deliberately NOT "speed == 0": the sliding rate window reports zero for the
 // first moments of every download, before it has enough history to measure, so
@@ -207,17 +230,17 @@ func (tc *TransferContext) IsStalled() bool {
 	tc.mu.RLock()
 	defer tc.mu.RUnlock()
 
-	if tc.state != TransferLifecycleDownloading || tc.workers == 0 {
+	if tc.state != TransferLifecycleDownloading || (tc.workers == 0 && tc.retriesPending == 0) {
 		return false
 	}
 	if tc.totalSize > 0 && tc.downloadedSize >= tc.totalSize {
 		return false
 	}
-	since := tc.workingSince
+	since := tc.silentSince
 	if tc.lastProgressAt.After(since) {
 		since = tc.lastProgressAt
 	}
-	return time.Since(since) > StallAfter
+	return !since.IsZero() && time.Since(since) > StallAfter
 }
 
 // SetLocalProgress sets the local download speed and ETA under one lock.
