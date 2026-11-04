@@ -187,10 +187,27 @@ func isTransientError(err error) bool {
 	// code:503 ...", which none of the phrases below match, so without this
 	// one API blip failed the whole transfer.
 	var putioErr *putio.ErrorResponse
-	if errors.As(err, &putioErr) && putioErr.Response != nil {
-		if code := putioErr.Response.StatusCode; code == http.StatusTooManyRequests || code >= 500 {
-			return true
-		}
+	if errors.As(err, &putioErr) && putioErr.Response != nil && retryableStatus(putioErr.Response.StatusCode) {
+		return true
+	}
+
+	// put.io's file server answering with a status grab reports as
+	// "server returned 500 Internal Server Error": only the 502, 503 and 504
+	// wordings match a phrase below.
+	var statusErr grab.StatusCodeError
+	if errors.As(err, &statusErr) && retryableStatus(int(statusErr)) {
+		return true
+	}
+
+	// Anything that failed at the network layer (no route, network
+	// unreachable, a reset) or in a DNS lookup that may succeed next time.
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && (dnsErr.IsTemporary || dnsErr.IsTimeout) {
+		return true
 	}
 
 	// Any network timeout is retryable regardless of how it is worded.
@@ -229,6 +246,12 @@ func isTransientError(err error) bool {
 	}
 
 	return false
+}
+
+// retryableStatus reports whether an HTTP status is worth asking again: a
+// request timeout, too many requests, or a server-side failure.
+func retryableStatus(code int) bool {
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
 }
 
 func downloadRetryDelay(attempt int) (time.Duration, bool) {

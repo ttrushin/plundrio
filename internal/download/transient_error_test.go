@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	grab "github.com/cavaliergopher/grab/v3"
 	"github.com/elsbrock/go-putio"
 )
 
@@ -59,6 +60,18 @@ func TestUnexpectedEOFIsTransient(t *testing.T) {
 		{"put.io API 503", fmt.Errorf("failed to get download URL: %w", putioAPIError(503)), true},
 		{"put.io API 404", fmt.Errorf("failed to get download URL: %w", putioAPIError(404)), false},
 		{"put.io API 401", fmt.Errorf("failed to get download URL: %w", putioAPIError(401)), false},
+
+		// The file server, as grab reports its status.
+		{"file server 500", fmt.Errorf("download failed: %w", grab.StatusCodeError(500)), true},
+		{"file server 408", fmt.Errorf("download failed: %w", grab.StatusCodeError(408)), true},
+		{"file server 522", fmt.Errorf("download failed: %w", grab.StatusCodeError(522)), true},
+		{"file server 404", fmt.Errorf("download failed: %w", grab.StatusCodeError(404)), false},
+		{"file server 403", fmt.Errorf("download failed: %w", grab.StatusCodeError(403)), false},
+
+		// The network layer and DNS, as the standard library reports them.
+		{"network unreachable", fmt.Errorf("get download URL: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: network is unreachable")}), true},
+		{"no route to host", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: no route to host")}, true},
+		{"DNS server misbehaving", &net.DNSError{Err: "server misbehaving", Name: "api.put.io", IsTemporary: true}, true},
 		{"503", errors.New("bad response: 503 Service Unavailable"), true},
 
 		// Must stay permanent.
