@@ -298,3 +298,36 @@ func TestScheduledRetryCountsAsActive(t *testing.T) {
 		t.Errorf("retriesPending = %d after the wait ended, want 0", transferCtx.retriesPending)
 	}
 }
+
+// A retry whose delay has ended but cannot enter a full queue is only
+// waiting for a worker; it must not read stalled.
+func TestRetryWaitingForRoomIsNotStalled(t *testing.T) {
+	m := newDownloadManager(t, "http://127.0.0.1:1")
+	transferCtx := startTransfer(t, m, 100)
+	// Another transfer's files fill the queue.
+	m.coordinator.InitiateTransfer(2, "pack", 200, 99)
+	_ = m.coordinator.StartDownload(2)
+	for i := 0; i < cap(m.jobs); i++ {
+		m.jobs <- downloadJob{FileID: int64(1000 + i), TransferID: 2}
+	}
+	// The file of transfer 1 failed fast three times; its attempt began long ago.
+	transferCtx.BeginFile(time.Now().Add(-2 * StallAfter))
+	transferCtx.EndFile()
+
+	m.downloadRetryDelay = func(int) (time.Duration, bool) { return time.Millisecond, true }
+	if !m.scheduleDownloadRetry(downloadJob{FileID: 10, Name: "movie.mkv", TransferID: 1}, errors.New("connection reset")) {
+		t.Fatal("not scheduled")
+	}
+	time.Sleep(200 * time.Millisecond) // retry delay long over; job waits for room in the queue
+	transferCtx.mu.RLock()
+	pending, workers := transferCtx.retriesPending, transferCtx.workers
+	transferCtx.mu.RUnlock()
+	if pending != 0 || workers != 0 {
+		t.Errorf("retriesPending=%d workers=%d once the delay is over, want 0 and 0", pending, workers)
+	}
+	if transferCtx.IsStalled() {
+		t.Error("a file only waiting for a free worker reads stalled")
+	}
+	close(m.stopChan)
+	m.workerWg.Wait()
+}

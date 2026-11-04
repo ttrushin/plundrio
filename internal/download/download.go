@@ -304,14 +304,18 @@ func (m *Manager) scheduleDownloadRetry(job downloadJob, err error) bool {
 	m.workerWg.Add(1)
 	go func() {
 		defer m.workerWg.Done()
-		defer transferCtx.RetryDone()
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 
 		select {
 		case <-m.stopChan:
+			transferCtx.RetryDone()
 			return
 		case <-timer.C:
+			// The delay is over. Lower the count before queueing: the send
+			// can wait behind a full queue for hours, and a file waiting for
+			// a free worker is waiting, not stalled.
+			transferCtx.RetryDone()
 			// Removal can reclaim its disk marker before this timer fires.
 			// Queue admission checks the same generation before claiming a file.
 			m.queueDownload(job, transferCtx)
