@@ -1,9 +1,11 @@
+# The only workflow this fork keeps: it builds and runs the tests, which are
+# the contract. Upstream's release workflow, which published binaries and a
+# GHCR image, is gone: this fork publishes nothing.
 name: "Build"
 
 on:
   pull_request:
   push:
-    branches: [main]
 
 jobs:
   go:

@@ -2,6 +2,14 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+**This is Tyler's private fork of `elsbrock/plundrio`**: upstream v0.11.3
+plus the changes README.md lists under "This fork". It is deployed to one
+Proxmox container and publishes nothing: no release workflow, no image, no
+Renovate. The deploy recipe lives in the household repo (`shadowmoor`,
+`packages/media-pipeline/docs/references/plundrio.md`). Keep the module path
+`github.com/elsbrock/plundrio`; renaming it touches every import for no gain
+and makes taking upstream's next release harder.
+
 ## What is plundrio?
 
 plundrio is a put.io download client that integrates with the *arr stack (Sonarr, Radarr, Lidarr) by implementing the Transmission RPC protocol. It acts as a bridge: *arr apps send download requests via Transmission RPC, plundrio uploads torrents/magnets to put.io, monitors transfers, downloads completed files locally, and reports progress back to the *arr apps.
@@ -78,7 +86,17 @@ closed — a send on a closed channel panics even when the `stopChan` case of a
 
 ### Progress Reporting
 
-Progress is split 50/50: put.io download (0-50%) + local download (50-100%). This is calculated in `handleTorrentGet` and reported via standard Transmission fields.
+Progress is split 50/50: put.io download (0-50%) + local download (50-100%), in `calculateProgress` (`internal/server/progress.go`), and sent by `Server.torrentInfo`, which both `handleTorrentGet` and the status API read. Rules the tests hold:
+
+- `percentDone` and `leftUntilDone` come from the same fraction (`deriveLeftUntilDone`); Radarr and Sonarr read the byte fields, so a disagreement shows up two systems downstream.
+- Reported progress never goes backwards. A failed attempt rolls its bytes back (`rollbackAttemptBytes`), so the RPC layer reports the context's peak (`GetReportedDownloaded`).
+- A parked transfer reports download-waiting (3), never downloading (4): put.io not actively fetching, a local download with no worker yet, or no bytes for `StallAfter`. "Bytes arrived" is `MarkProgress`, called only for bytes off the wire, never for a resumed prefix.
+- Any transfer context is authoritative, with or without files. A review hold reports stopped.
+- The local speed is a sliding window (`internal/download/rate.go`), published every tick and cleared when an attempt fails.
+
+### Status API
+
+`internal/webui`: read-only, on `UIListenAddr`, never on the RPC port. Its reported view is `Server.Reported`, the map torrent-get sends, so the two cannot drift. An outside watcher reads `/api/v1/health` (`stalled`, `transfers_total`, `transfers_by_phase`) and the `phase`, `local` and `putio` fields of `/api/v1/transfers`; keep those names. `health.status` is a fixed `"ok"`: reaching the endpoint is the signal.
 
 ### Transfer Lifecycle States
 
@@ -136,7 +154,8 @@ go test -race ./...    # required: most defects here are concurrency bugs
 ```
 
 Coverage: `internal/download` (category store, transfer monitor, shutdown,
-byte accounting, errors, window, keep-seeding markers). Also `internal/server`
+byte accounting, progress signals and the rate window, resume against a
+Range server, errors, window, keep-seeding markers), `internal/webui`. Also `internal/server`
 (torrent-add category handling, local-data deletion, progress,
 extract-category, keep-seeding removability and time limit, torrent-remove source
 deletion).

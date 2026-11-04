@@ -24,8 +24,66 @@ download step from the origin to put.io, saving time and bandwidth. However, in
 all other cases, a direct download from the origin may be more beneficial, as
 put.io essentially performs the same download process.
 
+> **This is Tyler Trushin's private fork of
+> [elsbrock/plundrio](https://github.com/elsbrock/plundrio)**: upstream
+> v0.11.3 plus the changes in [This fork](#this-fork). It runs in one
+> household's Proxmox container and publishes no release and no image.
+> Every install path under [Installation](#-installation) fetches upstream's
+> own build, which lacks these changes.
+
+## This fork
+
+What it adds to upstream v0.11.3:
+
+- **Phase-aware progress.** A put.io transfer is fetched by put.io, then
+  copied to local disk; Transmission has one number for both. Both phases
+  map onto one scale (0-50% fetching, 50-100% copying), and `percentDone`
+  and `leftUntilDone` come from the same fraction, so Radarr and Sonarr,
+  which read the byte fields, agree with anything reading the percentage.
+  The fetch phase uses put.io's exact byte count. Reported progress never
+  goes backwards, even while a failed attempt is rolled back for a retry.
+  A transfer that is parked (put.io queued or assembling, or waiting for a
+  local worker, or no bytes for 30 s) reports download-waiting, not
+  downloading, so a watchdog that strikes slow downloads leaves it alone.
+- **Honest speed.** The local speed is a 30 s sliding window, published on
+  every tick and cleared when an attempt fails, so a stalled download
+  reports zero rather than its last good speed.
+- **A status API and web UI** on their own port (`ui-listen`,
+  `PLDR_UI_LISTEN`, default `:9092`, empty turns it off): both phases,
+  local speed and ETA, put.io's swarm speed and peers, the lifecycle phase
+  (`queued`, `fetching`, `handover`, `downloading`, `completing`, `done`,
+  `failed`, `cancelled`, `review`) and, beside it, exactly what torrent-get
+  tells the *arr. Read-only and unauthenticated: keep it off the LAN.
+  `/api/v1/transfers`, `/api/v1/transfers/<id>`, `/api/v1/account`,
+  `/api/v1/health`, `/metrics`.
+- **torrent-get sends `isFinished`** (true exactly when upstream's
+  removable rule says the *arr may remove the torrent), and `fileCount`,
+  `file-count` and `labels`.
+- **torrent-remove clears the put.io record.** put.io's cancel leaves a
+  finished transfer on the list as COMPLETED, and plundrio would go on
+  reporting it; `DeleteTransfer` cancels and then calls `transfers/remove`
+  for that one id.
+- **More transient errors are retried**: io.EOF, TLS handshake timeouts,
+  DNS failures, a server closing an idle connection, HTTP/2 stream errors.
+
+The Go module path stays `github.com/elsbrock/plundrio`, so upstream's
+changes keep applying cleanly.
+
+### Building and deploying this fork
+
+```bash
+go test -race ./...     # must pass; the tests are the contract
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+  -o plundrio-linux-amd64 ./cmd/plundrio
+```
+
+The container image, compose file and units, and the steps that ship the
+binary, live in the household's own repo (`shadowmoor`), in
+`packages/media-pipeline/docs/references/plundrio.md`, "The fork".
+
 <h2>📋 Table of Contents</h2>
 
+- [This fork](#this-fork)
 - [🚀 Features](#-features)
 - [🔧 How It Works](#-how-it-works)
   - [Transfer State Tracking for \*arr Integration](#transfer-state-tracking-for-arr-integration)
