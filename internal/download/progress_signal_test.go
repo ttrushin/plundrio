@@ -1,0 +1,154 @@
+package download
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+)
+
+// These tests pin down what the transfer context tells the RPC layer and the
+// status API while a file downloads: when bytes last arrived, the current
+// speed, and the byte count the *arr is shown.
+
+// TestWireBytesMarkProgress: bytes arriving over the wire record when they
+// arrived, which is what keeps a live download reported as downloading.
+func TestWireBytesMarkProgress(t *testing.T) {
+	const size = 1 << 20
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(size))
+		w.WriteHeader(http.StatusOK)
+		writeSlowly(w, size)
+	}))
+	defer srv.Close()
+
+	m := newDownloadManager(t, srv.URL)
+	transferCtx := startTransfer(t, m, size)
+
+	if err := m.downloadWithRetry(newDownloadState(1, 10, "movie.mkv")); err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+	if transferCtx.GetLastProgress().IsZero() {
+		t.Error("bytes arrived but the transfer never recorded progress")
+	}
+	if got := transferCtx.GetReportedDownloaded(); got != size {
+		t.Errorf("reported %d bytes for a %d byte file", got, size)
+	}
+}
+
+// TestResumedPrefixIsNotProgress: when grab resumes a partial file, the bytes
+// already on disk count toward the total but did not arrive now. Counting
+// them as progress would make a dead connection look alive.
+func TestResumedPrefixIsNotProgress(t *testing.T) {
+	const size = 1 << 20
+	const prefix = size / 2
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.Itoa(size))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		// Accept the resume, then send nothing at all and hang up.
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", prefix, size-1, size))
+		w.Header().Set("Content-Length", strconv.Itoa(size-prefix))
+		w.WriteHeader(http.StatusPartialContent)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(20 * tickInterval)
+	}))
+	defer srv.Close()
+
+	m := newDownloadManager(t, srv.URL)
+	transferCtx := startTransfer(t, m, size)
+
+	target := filepath.Join(m.cfg.TargetDir, "movie.mkv")
+	if err := os.WriteFile(target, make([]byte, prefix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	state := newDownloadState(1, 10, "movie.mkv")
+	if err := m.downloadFile(state); err == nil {
+		t.Fatal("expected the stalled resume to fail")
+	}
+
+	downloaded, _, _, _ := transferCtx.GetProgress()
+	if downloaded != prefix {
+		t.Fatalf("transfer total = %d, want the resumed prefix %d; the test would prove nothing", downloaded, prefix)
+	}
+	if last := transferCtx.GetLastProgress(); !last.IsZero() {
+		t.Errorf("the resumed prefix was recorded as progress at %v; no byte arrived", last)
+	}
+	if speed, _ := transferCtx.GetLocalProgress(); speed != 0 {
+		t.Errorf("speed = %.0f B/s with no byte arriving; the prefix was measured as throughput", speed)
+	}
+}
+
+// TestFailedAttemptKeepsReportedPeakAndClearsSpeed: rolling a failed attempt
+// back lowers the exact count, but the count the *arr is shown holds, and the
+// speed and ETA stop claiming a download that is not running.
+func TestFailedAttemptKeepsReportedPeakAndClearsSpeed(t *testing.T) {
+	const size = 1 << 20
+	srv := httptest.NewServer(serveThenTruncate(size))
+	defer srv.Close()
+
+	m := newDownloadManager(t, srv.URL)
+	transferCtx := startTransfer(t, m, size)
+
+	state := newDownloadState(1, 10, "movie.mkv")
+	if err := m.downloadFile(state); err == nil {
+		t.Fatal("expected the truncated download to fail")
+	}
+	requireProgressWasReported(t, state)
+	peak := transferCtx.GetReportedDownloaded()
+	if peak == 0 {
+		t.Fatal("the failed attempt reported no bytes; the test would prove nothing")
+	}
+
+	m.rollbackAttemptBytes(state)
+
+	if downloaded, _, _, _ := transferCtx.GetProgress(); downloaded != 0 {
+		t.Errorf("exact count after rollback = %d, want 0", downloaded)
+	}
+	if got := transferCtx.GetReportedDownloaded(); got != peak {
+		t.Errorf("reported count fell from %d to %d during the retry", peak, got)
+	}
+	if speed, eta := transferCtx.GetLocalProgress(); speed != 0 || !eta.IsZero() {
+		t.Errorf("speed %.0f and ETA %v survive a failed attempt", speed, eta)
+	}
+}
+
+// TestStalledNeedsElapsedTimeNotZeroSpeed: a context with no bytes yet is not
+// stalled until StallAfter has passed, and one whose bytes are all in is
+// never stalled.
+func TestStalledNeedsElapsedTimeNotZeroSpeed(t *testing.T) {
+	fresh := NewTransferContext(1, 1, TransferLifecycleDownloading)
+	fresh.SetTotalSize(100)
+	if fresh.IsStalled() {
+		t.Error("a context created just now is stalled")
+	}
+
+	old := NewTransferContext(1, 1, TransferLifecycleDownloading)
+	old.SetTotalSize(100)
+	old.createdAt = time.Now().Add(-2 * StallAfter)
+	if !old.IsStalled() {
+		t.Error("no byte in twice StallAfter, yet not stalled")
+	}
+	old.MarkProgress(time.Now())
+	if old.IsStalled() {
+		t.Error("bytes just arrived, yet stalled")
+	}
+
+	done := NewTransferContext(1, 1, TransferLifecycleDownloading)
+	done.SetTotalSize(100)
+	done.AddDownloadedBytes(100)
+	done.createdAt = time.Now().Add(-2 * StallAfter)
+	if done.IsStalled() {
+		t.Error("every byte is in, yet stalled")
+	}
+}

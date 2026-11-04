@@ -27,6 +27,12 @@ type Config struct {
 	// ListenAddr is the address to listen for transmission-rpc requests
 	ListenAddr string
 
+	// UIListenAddr is where the read-only status API and browser UI listen.
+	// It is a SEPARATE port from ListenAddr on purpose: exposing the UI must
+	// never expose the Transmission RPC, which has no authentication and can
+	// add and delete transfers. Empty disables the UI entirely.
+	UIListenAddr string
+
 	// WorkerCount is the number of concurrent download workers (default: 4)
 	WorkerCount int
 

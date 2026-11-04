@@ -20,6 +20,7 @@ func applyReviewStatus(info map[string]interface{}, size int, includeFiles bool)
 	info["seedRatioMode"] = transmissionLimitModeUnlimited
 	info["seedIdleMode"] = transmissionLimitModeUnlimited
 	info["secondsSeeding"] = int64(0)
+	info["isFinished"] = false
 	info["errorString"] = download.NeedsReviewMessage
 	info["plundrioState"] = "needs-review"
 	if includeFiles {

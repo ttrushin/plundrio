@@ -16,6 +16,18 @@ import (
 // land after the download has been settled.
 //
 // cancelDownload aborts the request when a stall is detected.
+//
+// It publishes to the transfer context, which is what the Transmission RPC
+// layer reports to the *arr clients and what the status API shows. Two rules
+// govern it:
+//
+//  1. Publish speed and ETA on EVERY tick, including ticks where nothing
+//     arrived. A loop that only publishes when bytes arrive leaves a stalled
+//     download advertising its last healthy speed indefinitely, and anything
+//     reading rateDownload is then blind to exactly the condition it exists
+//     to detect.
+//
+//  2. Speed is a sliding window, not an average since the start. See rate.go.
 func (m *Manager) trackDownloadProgress(
 	ctx context.Context,
 	state *DownloadState,
@@ -41,6 +53,14 @@ func (m *Manager) trackDownloadProgress(
 	// Tracks when the byte count last advanced, for stall detection.
 	lastAdvance := time.Now()
 
+	// The rate window and lastSeen are seeded on the first tick that knows the
+	// file size. grab reads any partial file on disk before it learns the size,
+	// so by then BytesComplete includes the resumed prefix. Seeding there means
+	// the prefix is never measured as throughput and never counts as bytes
+	// that arrived over the wire.
+	seeded := false
+	var lastSeen int64
+
 	for {
 		select {
 		case <-progressTicker.C:
@@ -49,38 +69,43 @@ func (m *Manager) trackDownloadProgress(
 				continue
 			}
 
-			state.mu.Lock()
+			now := time.Now()
 			bytesComplete := resp.BytesComplete()
+			if !seeded {
+				if state.rate == nil {
+					state.rate = newRateWindow()
+				}
+				state.rate.Reset(now, bytesComplete)
+				lastSeen = bytesComplete
+				seeded = true
+			}
+			speed := state.rate.Observe(now, bytesComplete)
+			eta := etaFrom(now, totalSize-bytesComplete, speed)
+
+			state.mu.Lock()
 			bytesDelta := bytesComplete - state.downloaded
 			state.downloaded = bytesComplete
 			state.Progress = resp.Progress()
-
-			// Calculate ETA based on current download rate
-			elapsed := time.Since(state.StartTime).Seconds()
-			if elapsed > 0 {
-				speed := float64(state.downloaded) / elapsed
-				remaining := float64(totalSize - state.downloaded)
-				if speed > 0 {
-					etaSeconds := remaining / speed
-					state.ETA = time.Now().Add(time.Duration(etaSeconds) * time.Second)
-				}
-			}
-
-			downloadedMB := float64(state.downloaded) / 1024 / 1024
-			totalMB := float64(totalSize) / 1024 / 1024
-			progress := state.Progress * 100
-			speedMBps := downloadedMB / elapsed
-			eta := time.Until(state.ETA).Round(time.Second)
-			state.LastProgress = time.Now()
+			state.ETA = eta
+			state.LastProgress = now
 			state.mu.Unlock()
 
-			// Update transfer context with downloaded bytes if it exists
-			if exists && bytesDelta > 0 {
-				transferCtx.AddDownloadedBytes(bytesDelta)
-				transferCtx.SetLocalProgress(speedMBps*1024*1024, state.ETA)
+			arrived := bytesComplete > lastSeen
+			if arrived {
+				lastSeen = bytesComplete
+			}
+
+			if exists {
+				if bytesDelta > 0 {
+					transferCtx.AddDownloadedBytes(bytesDelta)
+				}
+				if arrived {
+					transferCtx.MarkProgress(now)
+				}
+				// Published unconditionally: a stall must be visible.
+				transferCtx.SetLocalProgress(speed, eta)
 
 				downloadedSize, transferTotal, _, _ := transferCtx.GetProgress()
-
 				log.Debug("download").
 					Str("file_name", state.Name).
 					Int64("transfer_id", state.TransferID).
@@ -90,19 +115,23 @@ func (m *Manager) trackDownloadProgress(
 					Msg("Updated transfer downloaded bytes")
 			}
 
-			log.Info("download").
+			logEvent := log.Info("download").
 				Str("file_name", state.Name).
-				Float64("progress_percent", progress).
-				Float64("downloaded_mb", downloadedMB).
-				Float64("total_mb", totalMB).
-				Float64("speed_mbps", speedMBps).
-				Str("eta", eta.String()).
-				Msg("Download progress")
+				Float64("progress_percent", float64(bytesComplete)/float64(totalSize)*100).
+				Float64("downloaded_mb", float64(bytesComplete)/1024/1024).
+				Float64("total_mb", float64(totalSize)/1024/1024).
+				Float64("speed_mbps", speed/1024/1024)
+			if eta.IsZero() {
+				logEvent = logEvent.Str("eta", "unknown")
+			} else {
+				logEvent = logEvent.Str("eta", time.Until(eta).Round(time.Second).String())
+			}
+			logEvent.Msg("Download progress")
 
 			// Stall detection: grab has no timeout of its own, so without this
 			// a wedged connection would pin this worker until process exit.
 			if bytesDelta > 0 {
-				lastAdvance = time.Now()
+				lastAdvance = now
 				continue
 			}
 			if stalled := time.Since(lastAdvance); stalled >= m.dlConfig.DownloadStallTimeout {

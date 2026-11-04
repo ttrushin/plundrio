@@ -367,9 +367,12 @@ func TestTorrentGetReportsCompletedTransfersAsRemovable(t *testing.T) {
 		seedIdleMode   int
 		secondsSeeding int64
 	}{
+		// leftUntilDone is derived from the same fraction as percentDone (see
+		// calculateProgress): "copying" is 50% fetched plus half the local
+		// copy, 75%; "error" is 30% of the fetch phase, 15%.
 		{hash: "completed", status: trStatusSeed, seedIdleMode: 1, secondsSeeding: 1},
-		{hash: "copying", status: trStatusDownload, leftUntilDone: 500, seedIdleMode: 2},
-		{hash: "error", status: trStatusStopped, leftUntilDone: 700, seedIdleMode: 2},
+		{hash: "copying", status: trStatusDownload, leftUntilDone: 250, seedIdleMode: 2},
+		{hash: "error", status: trStatusStopped, leftUntilDone: 850, seedIdleMode: 2},
 	}
 
 	for _, tt := range tests {

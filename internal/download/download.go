@@ -37,12 +37,7 @@ func (m *Manager) downloadWorker() {
 				m.downloadRetryAttempts.Delete(job.FileID)
 				continue
 			}
-			state := &DownloadState{
-				FileID:     job.FileID,
-				Name:       job.Name,
-				TransferID: job.TransferID,
-				StartTime:  time.Now(),
-			}
+			state := newDownloadState(job.TransferID, job.FileID, job.Name)
 			err := m.downloadWithRetry(state)
 			if err != nil {
 				if downloadErr, ok := err.(*DownloadError); ok && downloadErr.Type == "DownloadCancelled" {
@@ -139,6 +134,9 @@ func (m *Manager) rollbackAttemptBytes(state *DownloadState) {
 	}
 	if transferCtx, exists := m.coordinator.GetTransferContext(state.TransferID); exists {
 		transferCtx.AddDownloadedBytes(-contributed)
+		// Nothing is arriving until the retry starts, so a speed or ETA
+		// left over from this attempt would be a lie.
+		transferCtx.SetLocalProgress(0, time.Time{})
 		log.Debug("download").
 			Str("file_name", state.Name).
 			Int64("transfer_id", state.TransferID).
@@ -171,7 +169,7 @@ func isTransientError(err error) bool {
 		return false
 	}
 
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return true
 	}
 
@@ -193,6 +191,16 @@ func isTransientError(err error) bool {
 		"bad gateway",
 		"service unavailable",
 		"gateway timeout",
+		// Put.io's signed download URLs expire on an hourly boundary, so a
+		// long fetch is cut mid-stream. Each retry fetches a fresh URL and
+		// grab resumes from the bytes on disk, so these are cheap to retry
+		// and expensive to give up on: six films were stranded, then removed
+		// and blocklisted by Decluttarr, when they were treated as permanent.
+		"tls handshake timeout",
+		"no such host",
+		"server closed idle connection",
+		"http2: ",
+		"stream error",
 	}
 	for _, candidate := range transientMessages {
 		if strings.Contains(message, candidate) {
@@ -310,6 +318,13 @@ func (m *Manager) downloadFile(state *DownloadState) error {
 	// Set request context for cancellation
 	req = req.WithContext(ctx)
 
+	// Resume rather than restart when a partial file is already on disk. This
+	// is grab's default, but restart safety depends on it, so state it
+	// outright rather than inheriting a default that could change under us.
+	// A restart mid-film would otherwise re-fetch tens of gigabytes.
+	// TestGrabResumesFromPartialFile pins the behaviour down.
+	req.NoResume = false
+
 	// Set request headers
 	req.HTTPRequest.Header.Set("User-Agent", "plundrio/1.0")
 	req.HTTPRequest.Header.Set("Accept", "*/*")
@@ -388,6 +403,7 @@ func (m *Manager) downloadFile(state *DownloadState) error {
 
 			if finalDelta > 0 {
 				transferCtx.AddDownloadedBytes(finalDelta)
+				transferCtx.MarkProgress(time.Now())
 			}
 
 			downloadedSize, transferTotal, _, _ := transferCtx.GetProgress()

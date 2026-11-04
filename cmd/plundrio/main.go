@@ -17,6 +17,7 @@ import (
 	"github.com/elsbrock/plundrio/internal/download"
 	"github.com/elsbrock/plundrio/internal/log"
 	"github.com/elsbrock/plundrio/internal/server"
+	"github.com/elsbrock/plundrio/internal/webui"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -76,6 +77,7 @@ var runCmd = &cobra.Command{
 		putioFolder := strings.ToLower(viper.GetString("folder"))
 		oauthToken := viper.GetString("token")
 		listenAddr := viper.GetString("listen")
+		uiListenAddr := viper.GetString("ui-listen")
 		workerCount := viper.GetInt("workers")
 		// Use the dashed flag names as the lookup keys so that the flag, the
 		// PLDR_USE_CATEGORIES_* env vars, and config-file keys all resolve.
@@ -94,6 +96,7 @@ var runCmd = &cobra.Command{
 			Str("target_dir", targetDir).
 			Str("putio_folder", putioFolder).
 			Str("listen_addr", listenAddr).
+			Str("ui_listen_addr", uiListenAddr).
 			Int("workers", workerCount).
 			Bool("use_categories_target", useCategoriesTarget).
 			Bool("use_categories_putio", useCategoriesPutio).
@@ -137,6 +140,7 @@ var runCmd = &cobra.Command{
 			PutioFolder:            putioFolder,
 			OAuthToken:             oauthToken,
 			ListenAddr:             listenAddr,
+			UIListenAddr:           uiListenAddr,
 			WorkerCount:            workerCount,
 			StalledTransferTimeout: stalledTransferTimeout,
 			DownloadStartWindow:    downloadStartWindow,
@@ -199,6 +203,20 @@ var runCmd = &cobra.Command{
 			}
 		}()
 
+		// Start the read-only status API and UI on its own port. It is
+		// optional: an empty ui-listen disables it, and nothing else depends
+		// on it, so a failure here must never take the RPC server down with
+		// it — Radarr and Sonarr keep working regardless.
+		var ui *webui.Server
+		if cfg.UIListenAddr != "" {
+			ui = webui.New(cfg, client, dlManager, srv)
+			go func() {
+				if err := ui.Start(); err != nil {
+					log.Error("webui").Err(err).Msg("Status API and UI stopped")
+				}
+			}()
+		}
+
 		// Wait for interrupt signal
 		sigChan := make(chan os.Signal, 1)
 		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -211,6 +229,9 @@ var runCmd = &cobra.Command{
 		log.Info("shutdown").Msg("Stopping server...")
 		if err := srv.Stop(); err != nil {
 			log.Error("shutdown").Err(err).Msg("Error stopping server")
+		}
+		if ui != nil {
+			ui.Stop()
 		}
 
 		log.Info("shutdown").Msg("Stopping download manager...")
@@ -229,6 +250,7 @@ target: /path/to/downloads	# Target directory for downloads
 folder: "plundrio"					# Folder name on Put.io
 token: "" 									# Get a token with get-token
 listen: ":9091"							# Transmission RPC server address
+ui-listen: ":9092"						# Status API + web UI (read-only; separate port on purpose; "" disables)
 workers: 4									# Number of download workers
 use-categories-target: false # Put local downloads into per-category subfolders (e.g. <target>/tv)
 use-categories-putio: false  # Create per-category subfolders on Put.io (e.g. <folder>/tv)
@@ -242,7 +264,7 @@ download_start_window:       # Optional local download start window
 log_level: "info"					  # Log level (trace,debug,info,warn,error,fatal,panic,none,pretty)
 
 # Environment variables:
-# PLDR_TARGET, PLDR_FOLDER, PLDR_TOKEN, PLDR_LISTEN, PLDR_WORKERS,
+# PLDR_TARGET, PLDR_FOLDER, PLDR_TOKEN, PLDR_LISTEN, PLDR_UI_LISTEN, PLDR_WORKERS,
 # PLDR_USE_CATEGORIES_TARGET, PLDR_USE_CATEGORIES_PUTIO, PLDR_KEEP_SEEDING,
 # PLDR_KEEP_SEEDING_TIMEOUT,
 # PLDR_STALLED_TRANSFER_TIMEOUT,
@@ -346,7 +368,8 @@ func init() {
 	runCmd.Flags().StringP("target", "t", "", "Target directory for downloads (required)")
 	runCmd.Flags().StringP("folder", "f", "plundrio", "Put.io folder name")
 	runCmd.Flags().StringP("token", "k", "", "Put.io OAuth token (required)")
-	runCmd.Flags().StringP("listen", "l", ":9091", "Listen address")
+	runCmd.Flags().StringP("listen", "l", ":9091", "Transmission RPC listen address")
+	runCmd.Flags().String("ui-listen", ":9092", "Status API and web UI listen address (empty disables it)")
 	runCmd.Flags().IntP("workers", "w", 4, "Number of workers")
 	runCmd.Flags().Bool("use-categories-target", false, "Place local downloads into per-category subfolders of the target directory (based on the *arr download-dir)")
 	runCmd.Flags().Bool("use-categories-putio", false, "Create per-category subfolders under the Put.io folder and upload transfers into them")

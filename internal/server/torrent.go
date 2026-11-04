@@ -393,6 +393,7 @@ func (s *Server) handleTorrentGet(_ context.Context, args json.RawMessage) (inte
 		Msg("Retrieved all transfers from processor")
 
 	// Convert Put.io transfers to transmission format
+	includeFiles := slices.Contains(params.Fields, "files")
 	torrents := make([]map[string]interface{}, 0, len(transfers))
 	for _, t := range transfers {
 		// Filter by IDs if specified
@@ -400,125 +401,7 @@ func (s *Server) handleTorrentGet(_ context.Context, args json.RawMessage) (inte
 			continue
 		}
 
-		// Look up transfer context if available
-		var transferCtx *download.TransferContext
-		if ctx, exists := s.dlService.GetTransferContext(t.ID); exists {
-			transferCtx = ctx
-		}
-
-		// Calculate combined progress
-		prog := calculateProgress(progressInput{
-			PutioPercentDone: t.PercentDone,
-			PutioStatus:      t.Status,
-			PutioSize:        t.Size,
-			TransferCtx:      transferCtx,
-		})
-
-		percentDone := prog.PercentDone
-		status := prog.Status
-		leftUntilDone := prog.LeftUntilDone
-		eta := t.EstimatedTime
-		rateDownload := t.DownloadSpeed
-		seedIdleMode := transmissionLimitModeUnlimited
-		secondsSeeding := int64(0)
-
-		if s.removableByArr(transferCtx, prog, t) {
-			seedIdleMode = transmissionLimitModeSingle
-			secondsSeeding = 1
-			s.logSeedingTimeout(t)
-		}
-		errorCode := trErrorNone
-		errorString := t.ErrorMessage
-		if transferCtx != nil {
-			if localErr := transferCtx.GetError(); localErr != nil {
-				errorString = localErr.Error()
-			}
-		}
-		if errorString != "" {
-			errorCode = trErrorLocal
-		}
-
-		// Override ETA and rate with local values when available
-		if !prog.LocalETA.IsZero() {
-			if secsUntil := int64(time.Until(prog.LocalETA).Seconds()); secsUntil > 0 {
-				eta = secsUntil
-			}
-			if prog.LocalSpeed > 0 {
-				rateDownload = int(prog.LocalSpeed)
-			}
-		}
-
-		log.Debug("rpc").
-			Str("operation", "torrent-get").
-			Int64("id", t.ID).
-			Str("name", t.Name).
-			Float64("percent_done", percentDone*100).
-			Int64("left_until_done", leftUntilDone).
-			Int("status", status).
-			Msg("Calculated progress")
-
-		manifest, manifestErr := s.dlService.GetTransferFiles(t.ID)
-		// Arr builds its import path from downloadDir and name.
-		localName := download.TransferRoot(t.Name, manifest)
-		torrentInfo := map[string]interface{}{
-			"id":             t.ID,
-			"hashString":     t.Hash,
-			"name":           localName,
-			"eta":            eta,
-			"status":         status,
-			"downloadDir":    filepath.Join(s.cfg.TargetDir, s.localCategory(t.ID)),
-			"totalSize":      t.Size,
-			"leftUntilDone":  leftUntilDone,
-			"uploadedEver":   t.Uploaded,
-			"downloadedEver": t.Downloaded,
-			"percentDone":    percentDone,
-			"rateDownload":   rateDownload,
-			"rateUpload":     t.UploadSpeed,
-			"secondsSeeding": secondsSeeding,
-			"seedRatioLimit": 0,
-			"seedRatioMode":  transmissionLimitModeUnlimited,
-			"seedIdleLimit":  0,
-			"seedIdleMode":   seedIdleMode,
-			"uploadRatio": func() float64 {
-				if t.Size > 0 {
-					return float64(t.Uploaded) / float64(t.Size)
-				}
-				return 0
-			}(),
-			"error":       errorCode,
-			"errorString": errorString,
-		}
-
-		if slices.Contains(params.Fields, "files") {
-			files := []transmissionFile{}
-			if manifestErr == nil {
-				files, manifestErr = s.localTorrentFiles(t, manifest, percentDone >= 1)
-			}
-			if manifestErr != nil {
-				files = []transmissionFile{}
-			}
-			torrentInfo["files"] = files
-		}
-		if manifestErr != nil {
-			torrentInfo["status"] = trStatusStopped
-			torrentInfo["rateDownload"] = 0
-			torrentInfo["error"] = trErrorLocal
-			torrentInfo["errorString"] = fmt.Sprintf("list local files for transfer %d: %v", t.ID, manifestErr)
-		}
-		if s.dlService.RemovalPending(t.ID) {
-			// A failed removal is terminal local state, even without a context.
-			torrentInfo["status"] = trStatusStopped
-			torrentInfo["rateDownload"] = 0
-			torrentInfo["error"] = trErrorLocal
-			torrentInfo["errorString"] = "remote deletion pending; retry torrent-remove or remove the transfer on Put.io"
-		}
-		if s.dlService.NeedsReview(t.ID) || (transferCtx != nil && transferCtx.GetState() == download.TransferLifecycleNeedsReview) {
-			applyReviewStatus(torrentInfo, t.Size, slices.Contains(params.Fields, "files"))
-			if s.dlService.RemovalPending(t.ID) {
-				torrentInfo["errorString"] = "Reviewed record retirement pending; retry the explicit reviewed-retirement request. Local files remain unverified and untouched."
-			}
-		}
-
+		torrentInfo := s.torrentInfo(t, includeFiles)
 		torrents = append(torrents, torrentInfo)
 
 		// Log each torrent being added to the response
@@ -529,7 +412,7 @@ func (s *Server) handleTorrentGet(_ context.Context, args json.RawMessage) (inte
 			Str("name", t.Name).
 			Str("status", t.Status).
 			Int("size", t.Size).
-			Float64("percent_done", percentDone).
+			Interface("percent_done", torrentInfo["percentDone"]).
 			Msg("Added torrent to response")
 	}
 
@@ -551,6 +434,158 @@ func (s *Server) handleTorrentGet(_ context.Context, args json.RawMessage) (inte
 		Msg("Final result structure")
 
 	return result, nil
+}
+
+// torrentInfo builds the Transmission view of one transfer: exactly what
+// torrent-get tells an *arr. The status API reads the same map through
+// Reported, so the two can never disagree.
+func (s *Server) torrentInfo(t *putio.Transfer, includeFiles bool) map[string]interface{} {
+	// Look up transfer context if available
+	var transferCtx *download.TransferContext
+	if ctx, exists := s.dlService.GetTransferContext(t.ID); exists {
+		transferCtx = ctx
+	}
+
+	// Calculate combined progress
+	prog := calculateProgress(progressInput{
+		PutioPercentDone: t.PercentDone,
+		PutioStatus:      t.Status,
+		PutioSize:        t.Size,
+		PutioDownloaded:  t.Downloaded,
+		TransferCtx:      transferCtx,
+	})
+
+	percentDone := prog.PercentDone
+	status := prog.Status
+	leftUntilDone := prog.LeftUntilDone
+	eta := t.EstimatedTime
+	rateDownload := t.DownloadSpeed
+	seedIdleMode := transmissionLimitModeUnlimited
+	secondsSeeding := int64(0)
+
+	// Removable is how the *arr learns a download is finished: it removes a
+	// seeding torrent once the torrent passes its idle limit, and that
+	// torrent-remove is what clears the put.io record.
+	removable := s.removableByArr(transferCtx, prog, t)
+	if removable {
+		seedIdleMode = transmissionLimitModeSingle
+		secondsSeeding = 1
+		s.logSeedingTimeout(t)
+	}
+	errorCode := trErrorNone
+	errorString := t.ErrorMessage
+	if transferCtx != nil {
+		if localErr := transferCtx.GetError(); localErr != nil {
+			errorString = localErr.Error()
+		}
+	}
+	if errorString != "" {
+		errorCode = trErrorLocal
+	}
+
+	// Override ETA and rate with local values when available
+	if !prog.LocalETA.IsZero() {
+		if secsUntil := int64(time.Until(prog.LocalETA).Seconds()); secsUntil > 0 {
+			eta = secsUntil
+		}
+		if prog.LocalSpeed > 0 {
+			rateDownload = int(prog.LocalSpeed)
+		}
+	}
+
+	log.Debug("rpc").
+		Str("operation", "torrent-get").
+		Int64("id", t.ID).
+		Str("name", t.Name).
+		Float64("percent_done", percentDone*100).
+		Int64("left_until_done", leftUntilDone).
+		Int("status", status).
+		Bool("removable", removable).
+		Msg("Calculated progress")
+
+	manifest, manifestErr := s.dlService.GetTransferFiles(t.ID)
+	// Arr builds its import path from downloadDir and name.
+	localName := download.TransferRoot(t.Name, manifest)
+
+	// The file count comes from the saved manifest when there is one, which
+	// survives a restart; the context's count does not.
+	fileCount := len(manifest)
+	if fileCount == 0 && transferCtx != nil {
+		fileCount = int(transferCtx.TotalFiles)
+	}
+
+	// Echo the stored category back as a label so the *arr can correlate the
+	// item. Transmission 4 clients ask for labels.
+	labels := []string{}
+	if category := s.dlService.GetCategory(t.ID); category != "" {
+		labels = append(labels, category)
+	}
+
+	torrentInfo := map[string]interface{}{
+		"id":             t.ID,
+		"hashString":     t.Hash,
+		"name":           localName,
+		"eta":            eta,
+		"status":         status,
+		"isFinished":     removable,
+		"downloadDir":    filepath.Join(s.cfg.TargetDir, s.localCategory(t.ID)),
+		"totalSize":      t.Size,
+		"leftUntilDone":  leftUntilDone,
+		"uploadedEver":   t.Uploaded,
+		"downloadedEver": t.Downloaded,
+		"percentDone":    percentDone,
+		"rateDownload":   rateDownload,
+		"rateUpload":     t.UploadSpeed,
+		"secondsSeeding": secondsSeeding,
+		"seedRatioLimit": 0,
+		"seedRatioMode":  transmissionLimitModeUnlimited,
+		"seedIdleLimit":  0,
+		"seedIdleMode":   seedIdleMode,
+		"fileCount":      fileCount,
+		"file-count":     fileCount,
+		"labels":         labels,
+		"uploadRatio": func() float64 {
+			if t.Size > 0 {
+				return float64(t.Uploaded) / float64(t.Size)
+			}
+			return 0
+		}(),
+		"error":       errorCode,
+		"errorString": errorString,
+	}
+
+	if includeFiles {
+		files := []transmissionFile{}
+		if manifestErr == nil {
+			files, manifestErr = s.localTorrentFiles(t, manifest, percentDone >= 1)
+		}
+		if manifestErr != nil {
+			files = []transmissionFile{}
+		}
+		torrentInfo["files"] = files
+	}
+	if manifestErr != nil {
+		torrentInfo["status"] = trStatusStopped
+		torrentInfo["rateDownload"] = 0
+		torrentInfo["error"] = trErrorLocal
+		torrentInfo["errorString"] = fmt.Sprintf("list local files for transfer %d: %v", t.ID, manifestErr)
+		torrentInfo["isFinished"] = false
+	}
+	if s.dlService.RemovalPending(t.ID) {
+		// A failed removal is terminal local state, even without a context.
+		torrentInfo["status"] = trStatusStopped
+		torrentInfo["rateDownload"] = 0
+		torrentInfo["error"] = trErrorLocal
+		torrentInfo["errorString"] = "remote deletion pending; retry torrent-remove or remove the transfer on Put.io"
+		torrentInfo["isFinished"] = false
+	}
+	if s.dlService.NeedsReview(t.ID) || (transferCtx != nil && transferCtx.GetState() == download.TransferLifecycleNeedsReview) {
+		applyReviewStatus(torrentInfo, t.Size, includeFiles)
+		if s.dlService.RemovalPending(t.ID) {
+			torrentInfo["errorString"] = "Reviewed record retirement pending; retry the explicit reviewed-retirement request. Local files remain unverified and untouched."
+		}
+	}
+	return torrentInfo
 }
 
 type transmissionFile struct {

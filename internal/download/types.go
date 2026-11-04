@@ -22,9 +22,25 @@ type DownloadState struct {
 	LastProgress time.Time
 	StartTime    time.Time
 
+	// rate measures the CURRENT download speed over a sliding window. Each
+	// attempt seeds it with whatever grab already has on disk, so a resumed
+	// prefix is never counted as throughput. See rate.go.
+	rate *rateWindow
+
 	// Mutex to protect access to downloaded bytes counter
 	mu         sync.Mutex
 	downloaded int64
+}
+
+// newDownloadState creates a DownloadState ready to track one file.
+func newDownloadState(transferID, fileID int64, name string) *DownloadState {
+	return &DownloadState{
+		TransferID: transferID,
+		FileID:     fileID,
+		Name:       name,
+		StartTime:  time.Now(),
+		rate:       newRateWindow(),
+	}
 }
 
 // TransferLifecycleState represents the possible states of a transfer
@@ -71,6 +87,10 @@ type TransferContext struct {
 	FileID     int64
 	TotalFiles int32
 
+	// createdAt is when the context was made, used as the stall baseline
+	// before any bytes have arrived.
+	createdAt time.Time
+
 	// Mutable fields — access only via methods or under mu from same package.
 	completedFiles int32
 	failedFiles    int32
@@ -78,6 +98,17 @@ type TransferContext struct {
 	downloadedSize int64   // Total downloaded bytes
 	localSpeed     float64 // Current local download speed in bytes/sec
 	localETA       time.Time
+	// peakDownloaded is the most downloadedSize has ever been. A failed
+	// attempt rolls its bytes back (see rollbackAttemptBytes) and the retry
+	// adds them again once grab resumes, so downloadedSize can dip for the
+	// length of a retry delay. What the *arr is told must never go
+	// backwards, so the RPC layer reports this instead. See
+	// GetReportedDownloaded.
+	peakDownloaded int64
+	// lastProgressAt is when bytes last actually arrived over the wire. A
+	// zero speed alone cannot tell "stalled" from "just started", because the
+	// rate window needs a moment of history before it can report anything.
+	lastProgressAt time.Time
 	state          TransferLifecycleState
 	err            error
 	review         *transferReview // original identity retained if durable publication fails
@@ -90,14 +121,80 @@ func NewTransferContext(id int64, totalFiles int32, state TransferLifecycleState
 		ID:         id,
 		TotalFiles: totalFiles,
 		state:      state,
+		createdAt:  time.Now(),
 	}
 }
 
 // AddDownloadedBytes atomically adds delta to the downloaded byte count.
+//
+// It does NOT mark progress: a retry re-adds the bytes a failed attempt
+// rolled back, and those did not arrive now. Callers that saw bytes arrive
+// over the wire call MarkProgress as well.
 func (tc *TransferContext) AddDownloadedBytes(delta int64) {
 	tc.mu.Lock()
 	tc.downloadedSize += delta
+	if tc.downloadedSize > tc.peakDownloaded {
+		tc.peakDownloaded = tc.downloadedSize
+	}
 	tc.mu.Unlock()
+}
+
+// MarkProgress records that bytes arrived over the wire at the given time.
+func (tc *TransferContext) MarkProgress(at time.Time) {
+	tc.mu.Lock()
+	if at.After(tc.lastProgressAt) {
+		tc.lastProgressAt = at
+	}
+	tc.mu.Unlock()
+}
+
+// GetLastProgress returns when bytes last arrived, or the zero time if none
+// ever have.
+func (tc *TransferContext) GetLastProgress() time.Time {
+	tc.mu.RLock()
+	t := tc.lastProgressAt
+	tc.mu.RUnlock()
+	return t
+}
+
+// GetReportedDownloaded returns the byte count to report to a Transmission
+// client: the most this transfer has ever had on disk at once.
+//
+// GetProgress returns the exact current count, which a failed attempt
+// briefly lowers. Radarr and Sonarr show progress from the byte fields, and
+// Decluttarr derives a speed from how they move between polls, so a dip
+// reads as a large negative rate and earns a healthy download a slowness
+// strike. Reporting the peak keeps the reported view monotonic.
+func (tc *TransferContext) GetReportedDownloaded() int64 {
+	tc.mu.RLock()
+	v := tc.peakDownloaded
+	tc.mu.RUnlock()
+	return v
+}
+
+// IsStalled reports whether a transfer is downloading but has received no
+// bytes for longer than StallAfter.
+//
+// Deliberately NOT "speed == 0": the sliding rate window reports zero for the
+// first moments of every download, before it has enough history to measure, so
+// a speed test alone would flag every healthy download the instant it started.
+// Elapsed time since real progress is the honest question.
+func (tc *TransferContext) IsStalled() bool {
+	tc.mu.RLock()
+	defer tc.mu.RUnlock()
+
+	if tc.state != TransferLifecycleDownloading {
+		return false
+	}
+	if tc.totalSize > 0 && tc.downloadedSize >= tc.totalSize {
+		return false
+	}
+	if tc.lastProgressAt.IsZero() {
+		// Nothing has arrived yet. Give it the same grace as any other gap,
+		// measured from when the context was created.
+		return time.Since(tc.createdAt) > StallAfter
+	}
+	return time.Since(tc.lastProgressAt) > StallAfter
 }
 
 // SetLocalProgress sets the local download speed and ETA under one lock.
