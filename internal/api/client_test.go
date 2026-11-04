@@ -171,3 +171,22 @@ func TestDeleteTransferRefusesNonPositiveIDs(t *testing.T) {
 		}
 	}
 }
+
+// TestDeleteTransferSucceedsWhenOnlyCancelFails: put.io refuses to cancel a
+// transfer that has already finished, and the remove that follows is what
+// matters. A cancel error alone must not fail the removal, or every
+// torrent-remove of a finished item would read as failed.
+func TestDeleteTransferSucceedsWhenOnlyCancelFails(t *testing.T) {
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v2/transfers/cancel" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"status":"ERROR","error_type":"BadRequest","error_message":"finished"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"OK"}`))
+	}))
+	if err := c.DeleteTransfer(context.Background(), 107796244); err != nil {
+		t.Errorf("DeleteTransfer = %v; the record was removed, so the cancel error must not count", err)
+	}
+}

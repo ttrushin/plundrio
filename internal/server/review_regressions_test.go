@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -139,5 +141,55 @@ func TestPastETADoesNotCarryItsSpeed(t *testing.T) {
 	tr := getTorrent(t, s)
 	if tr["rateDownload"] == 123456 {
 		t.Error("a stale local speed was reported to the *arr")
+	}
+}
+
+// One file of a pack is rolled back for a retry while a sibling downloads.
+// The reported figure is the peak, which the sibling's bytes do not move
+// until they pass it, so the transfer is waiting, not downloading.
+func TestPeakAboveCurrentCountIsWaiting(t *testing.T) {
+	ctx := download.NewTransferContext(1, 2, download.TransferLifecycleDownloading)
+	ctx.SetTotalSize(2000)
+	ctx.AddDownloadedBytes(1500)
+	ctx.AddDownloadedBytes(-800) // file A rolled back for a retry
+	ctx.AddDownloadedBytes(100)  // file B goes on
+	ctx.MarkProgress(time.Now())
+
+	got := calculateProgress(progressInput{
+		PutioPercentDone: 100, PutioStatus: "COMPLETED", PutioSize: 2000, TransferCtx: ctx,
+	})
+	if got.Status != trStatusDownloadWaiting {
+		t.Errorf("status = %d while the figure is held at the peak, want %d", got.Status, trStatusDownloadWaiting)
+	}
+
+	ctx.AddDownloadedBytes(800) // past the peak again
+	got = calculateProgress(progressInput{
+		PutioPercentDone: 100, PutioStatus: "COMPLETED", PutioSize: 2000, TransferCtx: ctx,
+	})
+	if got.Status != trStatusDownload {
+		t.Errorf("status = %d once bytes pass the peak, want %d", got.Status, trStatusDownload)
+	}
+}
+
+// The held figures are per transfer and must not outlive it.
+func TestReportedHighIsForgotten(t *testing.T) {
+	ctx := download.NewTransferContext(7, 1, download.TransferLifecycleDownloading)
+	ctx.SetTotalSize(1000)
+	ctx.AddDownloadedBytes(300)
+	ctx.MarkProgress(time.Now())
+	s := serverWithContext(t, ctx)
+	getTorrent(t, s)
+	if _, ok := s.reportedHigh.Load(int64(7)); !ok {
+		t.Fatal("no held figure was recorded; the test would prove nothing")
+	}
+
+	s.dlService.(*torrentAddDownloadService).transfers = []*putio.Transfer{
+		{ID: 8, Hash: "other", Name: "other", Status: "DOWNLOADING", PercentDone: 10, Size: 1000},
+	}
+	if _, err := s.handleTorrentGet(context.Background(), json.RawMessage(`{"fields":["status"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.reportedHigh.Load(int64(7)); ok {
+		t.Error("the held figure of a transfer no longer listed was kept")
 	}
 }

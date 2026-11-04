@@ -193,7 +193,7 @@ func TestPhaseAgreesWithWhatTheArrIsTold(t *testing.T) {
 	}
 	s := newTestServer(src, &fakeAccount{})
 
-	want := map[float64]string{1: PhaseQueued, 2: PhaseQueued, 3: PhaseFailed, 4: PhaseHandover, 5: PhaseFetching}
+	want := map[float64]string{1: PhaseQueued, 2: PhaseQueued, 3: PhaseRemoving, 4: PhaseHandover, 5: PhaseFetching}
 	_, body := get(t, s, "/api/v1/transfers")
 	for _, item := range body["transfers"].([]interface{}) {
 		view := item.(map[string]interface{})
@@ -528,6 +528,33 @@ func TestAPIIsReadOnly(t *testing.T) {
 			if rec.Code == http.StatusOK {
 				t.Errorf("%s %s returned 200; the API must be read-only", method, path)
 			}
+		}
+	}
+}
+
+// TestAgreeWithReported pins each rule that brings a phase into line with
+// the status the *arr is told, including the ones plundrio's own state
+// already settles in the endpoint tests.
+func TestAgreeWithReported(t *testing.T) {
+	stoppedErr := server.ReportedProgress{Status: 0, Error: "list local files: bad manifest"}
+	waiting := server.ReportedProgress{Status: 3}
+	cases := []struct {
+		phase    string
+		reported server.ReportedProgress
+		want     string
+	}{
+		{PhaseDownloading, waiting, PhaseHandover},   // held above the real count
+		{PhaseFetching, waiting, PhaseQueued},        // put.io retrying, held
+		{PhaseDone, stoppedErr, PhaseFailed},         // a bad file list on a finished transfer
+		{PhaseHandover, stoppedErr, PhaseFailed},     // a bad file list with no context
+		{PhaseCancelled, stoppedErr, PhaseCancelled}, // already says what it is
+		{PhaseReview, stoppedErr, PhaseReview},       // a person must look, not a failure
+		{PhaseRemoving, stoppedErr, PhaseRemoving},   // every torrent-remove passes here
+		{PhaseDownloading, server.ReportedProgress{Status: 4}, PhaseDownloading},
+	}
+	for _, c := range cases {
+		if got := agreeWithReported(c.phase, c.reported); got != c.want {
+			t.Errorf("agreeWithReported(%s, %+v) = %s, want %s", c.phase, c.reported, got, c.want)
 		}
 	}
 }

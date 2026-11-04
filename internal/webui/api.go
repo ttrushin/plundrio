@@ -25,6 +25,7 @@ const (
 	PhaseFailed      = "failed"      // transfer failed
 	PhaseCancelled   = "cancelled"   // transfer cancelled
 	PhaseReview      = "review"      // put.io source gone with no proof of a local copy; a person must look
+	PhaseRemoving    = "removing"    // the *arr asked to remove it; put.io is being cleaned up
 )
 
 // PutioSide is what put.io reports about the swarm fetch — the first phase,
@@ -175,7 +176,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	writeMetric("plundrio_transfers", "Transfers by phase.", "gauge", func(b *strings.Builder) {
 		counts := map[string]int{}
 		for _, p := range []string{PhaseQueued, PhaseFetching, PhaseHandover,
-			PhaseDownloading, PhaseCompleting, PhaseDone, PhaseFailed, PhaseCancelled, PhaseReview} {
+			PhaseDownloading, PhaseCompleting, PhaseDone, PhaseFailed, PhaseCancelled, PhaseReview, PhaseRemoving} {
 			counts[p] = 0
 		}
 		for _, v := range views {
@@ -273,7 +274,7 @@ func (s *Server) buildView(t *putio.Transfer, ctx *download.TransferContext, has
 	if hasCtx && ctx != nil {
 		view.Local = buildLocalSide(ctx)
 	}
-	view.Phase = agreeWithReported(derivePhase(t, ctx, hasCtx, s.transfers.NeedsReview(t.ID)), reported)
+	view.Phase = agreeWithReported(derivePhase(t, ctx, hasCtx, s.transfers.NeedsReview(t.ID), s.transfers.RemovalPending(t.ID)), reported)
 
 	return view
 }
@@ -326,9 +327,15 @@ func buildLocalSide(ctx *download.TransferContext) *LocalSide {
 //
 // A review hold comes first: it can exist before the monitor has restored a
 // context after a restart, and it means a person has to decide.
-func derivePhase(t *putio.Transfer, ctx *download.TransferContext, hasCtx bool, needsReview bool) string {
+func derivePhase(t *putio.Transfer, ctx *download.TransferContext, hasCtx bool, needsReview, removalPending bool) string {
 	if needsReview {
 		return PhaseReview
+	}
+	// Every torrent-remove passes through here for a few seconds, so it must
+	// not read as failed. One whose remote deletion keeps failing stays here,
+	// and the *arr shows its error.
+	if removalPending {
+		return PhaseRemoving
 	}
 	if hasCtx && ctx != nil {
 		switch ctx.GetState() {
@@ -378,12 +385,11 @@ func derivePhase(t *putio.Transfer, ctx *download.TransferContext, hasCtx bool, 
 // agreeWithReported brings the phase into line with what the *arr is told
 // where plundrio's own state cannot see it: progress held above what a
 // retried transfer has (told download-waiting), and a transfer stopped with
-// an error by a pending removal or a bad file list, whose context may
-// already be gone.
+// an error by a bad file list.
 func agreeWithReported(phase string, reported server.ReportedProgress) string {
 	switch {
 	case reported.Status == 0 && reported.Error != "" &&
-		phase != PhaseFailed && phase != PhaseReview && phase != PhaseCancelled:
+		phase != PhaseFailed && phase != PhaseReview && phase != PhaseCancelled && phase != PhaseRemoving:
 		return PhaseFailed
 	case reported.Status == 3 && phase == PhaseDownloading:
 		return PhaseHandover

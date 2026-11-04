@@ -60,6 +60,7 @@ type TransferSource interface {
 	GetTransferContext(transferID int64) (*download.TransferContext, bool)
 	GetCategory(transferID int64) string
 	NeedsReview(transferID int64) bool
+	RemovalPending(transferID int64) bool
 }
 
 // Reporter is the RPC server surface the API needs: what torrent-get tells an

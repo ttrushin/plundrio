@@ -202,11 +202,18 @@ func calculateProgressWithContext(in progressInput) progressResult {
 		// disk after a restart count toward the total, but they did not
 		// arrive, and the rest of the transfer may sit behind a busy pool
 		// for hours.
+		//
+		// The same holds while the reported figure is the peak rather than
+		// the current count: a file rolled back for a retry waits, and a
+		// sibling's bytes do not move the figure until they pass the peak.
 		lastAt := ctx.GetLastProgress()
+		current, _, _, _ := ctx.GetProgress()
 		switch {
 		case lastAt.IsZero():
 			status = trStatusDownloadWaiting
 		case time.Since(lastAt) > download.StallAfter:
+			status = trStatusDownloadWaiting
+		case downloadedSize > current:
 			status = trStatusDownloadWaiting
 		default:
 			status = trStatusDownload

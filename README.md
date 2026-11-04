@@ -52,7 +52,7 @@ What it adds to upstream v0.11.3:
   `PLDR_UI_LISTEN`, default `:9092`, empty turns it off): both phases,
   local speed and ETA, put.io's swarm speed and peers, the lifecycle phase
   (`queued`, `fetching`, `handover`, `downloading`, `completing`, `done`,
-  `failed`, `cancelled`, `review`) and, beside it, exactly what torrent-get
+  `failed`, `cancelled`, `review`, `removing`) and, beside it, exactly what torrent-get
   tells the *arr. Read-only and unauthenticated: keep it off the LAN.
   `/api/v1/transfers`, `/api/v1/transfers/<id>`, `/api/v1/account`,
   `/api/v1/health`, `/metrics`.
