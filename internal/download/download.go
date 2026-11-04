@@ -13,6 +13,7 @@ import (
 	"time"
 
 	grab "github.com/cavaliergopher/grab/v3"
+	"github.com/elsbrock/go-putio"
 	"github.com/elsbrock/plundrio/internal/log"
 )
 
@@ -171,6 +172,17 @@ func isTransientError(err error) bool {
 
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return true
+	}
+
+	// put.io's own API answering 429 or 5xx, typically on the call that
+	// fetches a file's download link. go-putio words it as "putio error.
+	// code:503 ...", which none of the phrases below match, so without this
+	// one API blip failed the whole transfer.
+	var putioErr *putio.ErrorResponse
+	if errors.As(err, &putioErr) && putioErr.Response != nil {
+		if code := putioErr.Response.StatusCode; code == http.StatusTooManyRequests || code >= 500 {
+			return true
+		}
 	}
 
 	// Any network timeout is retryable regardless of how it is worded.

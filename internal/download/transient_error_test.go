@@ -6,8 +6,16 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"testing"
+
+	"github.com/elsbrock/go-putio"
 )
+
+// putioAPIError is how go-putio reports put.io's API answering with a status.
+func putioAPIError(code int) error {
+	return &putio.ErrorResponse{Response: &http.Response{StatusCode: code, Request: &http.Request{Method: http.MethodGet}}}
+}
 
 // The failure that stranded six films on 2026-08-30. Put.io's signed
 // download URLs expire on an hourly boundary, so a long fetch is cut
@@ -41,6 +49,14 @@ func TestUnexpectedEOFIsTransient(t *testing.T) {
 		{"http2 stream error", errors.New("http2: stream error: stream ID 3; INTERNAL_ERROR"), true},
 
 		{"429", errors.New("bad response: 429 Too Many Requests"), true},
+
+		// put.io's API, wrapped the way GetDownloadURL and downloadFile wrap it.
+		{"put.io API 429", fmt.Errorf("failed to get download URL: %w", fmt.Errorf("get download URL: %w", putioAPIError(429))), true},
+		{"put.io API 500", fmt.Errorf("failed to get download URL: %w", putioAPIError(500)), true},
+		{"put.io API 502", fmt.Errorf("failed to get download URL: %w", putioAPIError(502)), true},
+		{"put.io API 503", fmt.Errorf("failed to get download URL: %w", putioAPIError(503)), true},
+		{"put.io API 404", fmt.Errorf("failed to get download URL: %w", putioAPIError(404)), false},
+		{"put.io API 401", fmt.Errorf("failed to get download URL: %w", putioAPIError(401)), false},
 		{"503", errors.New("bad response: 503 Service Unavailable"), true},
 
 		// Must stay permanent.
