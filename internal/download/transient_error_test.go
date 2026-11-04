@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/elsbrock/go-putio"
 )
@@ -65,12 +67,47 @@ func TestUnexpectedEOFIsTransient(t *testing.T) {
 		{"403", errors.New("bad response: 403 Forbidden"), false},
 		{"no space", errors.New("write /volume1/media: no space left on device"), false},
 		{"cancelled", &DownloadError{Type: "DownloadCancelled"}, false},
-		// A context deadline or cancel is deliberate, never a network fault.
-		{"deadline exceeded", context.DeadlineExceeded, false},
+		// A cancel is deliberate; a deadline only ever comes from an HTTP
+		// timeout here, which is a network fault.
+		{"cancelled context", fmt.Errorf("download failed: %w", context.Canceled), false},
+		{"deadline exceeded", context.DeadlineExceeded, true},
 	}
 	for _, c := range cases {
 		if got := isTransientError(c.err); got != c.want {
 			t.Errorf("isTransientError(%q) = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// TestRealTimeoutsAreTransient uses the real error values, not strings:
+// a server that holds its headers past ResponseHeaderTimeout through the
+// download path, and an HTTP client timeout like go-putio's 30 s default.
+// Both match context.DeadlineExceeded in Go 1.27, which once made them
+// permanent and failed the whole transfer on one slow answer.
+func TestRealTimeoutsAreTransient(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+
+	m := newDownloadManager(t, slow.URL)
+	m.dlConfig.DownloadHeaderTimeout = 50 * time.Millisecond
+	startTransfer(t, m, 1000)
+	err := m.downloadFile(newDownloadState(1, 10, "movie.mkv"))
+	if err == nil {
+		t.Fatal("expected a header timeout")
+	}
+	if !isTransientError(err) {
+		t.Errorf("header timeout %q classified permanent", err)
+	}
+
+	client := &http.Client{Timeout: 50 * time.Millisecond}
+	_, err = client.Get(slow.URL)
+	if err == nil {
+		t.Fatal("expected a client timeout")
+	}
+	if !isTransientError(fmt.Errorf("get download URL: %w", err)) {
+		t.Errorf("client timeout %q classified permanent", err)
 	}
 }

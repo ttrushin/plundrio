@@ -161,13 +161,21 @@ func isTransientError(err error) bool {
 		return true
 	}
 
-	// Cancellation is deliberate, never transient.
+	// Cancellation is deliberate, never transient: shutdown and removal
+	// arrive as context.Canceled. A deadline is not one of those. The
+	// download context never carries one, so a DeadlineExceeded comes from
+	// an HTTP timeout (net/http's "timeout awaiting response headers" and
+	// go-putio's 30 s client timeout both match it), which is a network
+	// fault worth retrying.
 	var downloadErr *DownloadError
 	if errors.As(err, &downloadErr) && downloadErr.Type == "DownloadCancelled" {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
 
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
