@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -600,22 +601,36 @@ func (s *Server) torrentInfo(t *putio.Transfer, includeFiles bool) map[string]in
 	return torrentInfo
 }
 
-// holdReportedHigh keeps an in-progress transfer's reported progress from
-// falling. The context already reports its own peak; this covers the gap a
-// failed transfer leaves when it is processed again with a new context. Only
-// download-waiting and downloading are held: a stopped transfer carries its
-// own values and an error, and a finished one is already at 100%.
+// holdReportedHigh keeps a transfer's reported progress from falling. The
+// context already reports its own peak; this covers what a context cannot:
+// a failed transfer processed again with a new context, and put.io retrying
+// an errored transfer under the same id.
+//
+// A held figure is not movement, so a transfer held above what it really has
+// is reported download-waiting, never downloading: Decluttarr strikes a
+// "downloading" item whose byte count stands still. A stopped transfer is
+// held too, below 100% and with a byte left, but does not raise the mark; a
+// finished one is already at 100%.
 func (s *Server) holdReportedHigh(t *putio.Transfer, prog progressResult) progressResult {
-	if prog.Status != trStatusDownload && prog.Status != trStatusDownloadWaiting {
-		return prog
-	}
+	var high float64
 	if v, ok := s.reportedHigh.Load(t.ID); ok {
-		if high := v.(float64); high > prog.PercentDone {
+		high = v.(float64)
+	}
+	switch prog.Status {
+	case trStatusDownload, trStatusDownloadWaiting:
+		if high > prog.PercentDone {
 			prog.PercentDone = high
 			prog.LeftUntilDone = deriveLeftUntilDone(int64(t.Size), high)
+			prog.Status = trStatusDownloadWaiting
+		} else {
+			s.reportedHigh.Store(t.ID, prog.PercentDone)
+		}
+	case trStatusStopped:
+		if size := int64(t.Size); size > 0 && high > prog.PercentDone {
+			prog.PercentDone = math.Min(high, 1-1/float64(size))
+			prog.LeftUntilDone = max(deriveLeftUntilDone(size, prog.PercentDone), 1)
 		}
 	}
-	s.reportedHigh.Store(t.ID, prog.PercentDone)
 	return prog
 }
 

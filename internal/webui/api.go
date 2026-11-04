@@ -16,7 +16,7 @@ import (
 // Phase names. These are plundrio's own vocabulary, NOT Transmission's — the
 // whole point of this API is to say things Transmission cannot express.
 const (
-	PhaseQueued      = "queued"      // put.io has not started fetching
+	PhaseQueued      = "queued"      // put.io is not fetching right now: not started, waiting, or assembling the files
 	PhaseFetching    = "fetching"    // put.io pulling from the swarm
 	PhaseHandover    = "handover"    // put.io done, local download not started
 	PhaseDownloading = "downloading" // plundrio pulling from put.io to disk
@@ -273,7 +273,7 @@ func (s *Server) buildView(t *putio.Transfer, ctx *download.TransferContext, has
 	if hasCtx && ctx != nil {
 		view.Local = buildLocalSide(ctx)
 	}
-	view.Phase = derivePhase(t, ctx, hasCtx, s.transfers.NeedsReview(t.ID))
+	view.Phase = agreeWithReported(derivePhase(t, ctx, hasCtx, s.transfers.NeedsReview(t.ID)), reported)
 
 	return view
 }
@@ -361,14 +361,34 @@ func derivePhase(t *putio.Transfer, ctx *download.TransferContext, hasCtx bool, 
 		}
 	}
 
+	// The same split fetchPhaseStatus makes for the *arr: only an active
+	// swarm fetch is fetching.
 	switch t.Status {
-	case "IN_QUEUE":
-		return PhaseQueued
+	case "DOWNLOADING":
+		return PhaseFetching
 	case "ERROR":
 		return PhaseFailed
 	case "COMPLETED", "SEEDING":
 		return PhaseHandover
 	default:
-		return PhaseFetching
+		return PhaseQueued
 	}
+}
+
+// agreeWithReported brings the phase into line with what the *arr is told
+// where plundrio's own state cannot see it: progress held above what a
+// retried transfer has (told download-waiting), and a transfer stopped with
+// an error by a pending removal or a bad file list, whose context may
+// already be gone.
+func agreeWithReported(phase string, reported server.ReportedProgress) string {
+	switch {
+	case reported.Status == 0 && reported.Error != "" &&
+		phase != PhaseFailed && phase != PhaseReview && phase != PhaseCancelled:
+		return PhaseFailed
+	case reported.Status == 3 && phase == PhaseDownloading:
+		return PhaseHandover
+	case reported.Status == 3 && phase == PhaseFetching:
+		return PhaseQueued
+	}
+	return phase
 }

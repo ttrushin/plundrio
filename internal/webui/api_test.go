@@ -24,6 +24,7 @@ type fakeSource struct {
 	contexts   map[int64]*download.TransferContext
 	categories map[int64]string
 	review     map[int64]bool
+	removal    map[int64]bool
 }
 
 func (f *fakeSource) GetTransfers() []*putio.Transfer { return f.transfers }
@@ -40,7 +41,7 @@ func (f *fakeSource) SetCategory(int64, string)                  {}
 func (f *fakeSource) RemoveCategory(int64)                       {}
 func (f *fakeSource) RemoveTransfer(int64)                       {}
 func (f *fakeSource) PrepareRemoval(int64, bool) (string, error) { return "", nil }
-func (f *fakeSource) RemovalPending(int64) bool                  { return false }
+func (f *fakeSource) RemovalPending(id int64) bool               { return f.removal[id] }
 func (f *fakeSource) PrepareReviewRetirement(context.Context, *putio.Transfer) (string, error) {
 	return "", nil
 }
@@ -168,6 +169,39 @@ func TestStopDoesNotRaceStart(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Start did not return after Stop")
+	}
+}
+
+// TestPhaseAgreesWithWhatTheArrIsTold covers the cases where plundrio's own
+// state alone would name a different phase from the status the *arr gets.
+func TestPhaseAgreesWithWhatTheArrIsTold(t *testing.T) {
+	quiet := download.NewTransferContext(4, 1, download.TransferLifecycleDownloading)
+	quiet.SetTotalSize(1000)
+	quiet.AddDownloadedBytes(400)
+	quiet.MarkProgress(time.Now().Add(-2 * download.StallAfter))
+
+	src := &fakeSource{
+		transfers: []*putio.Transfer{
+			{ID: 1, Name: "Assembling", Status: "COMPLETING", PercentDone: 99, Size: 1000},
+			{ID: 2, Name: "Preparing", Status: "PREPARING_DOWNLOAD", Size: 1000},
+			{ID: 3, Name: "Removal pending", Status: "COMPLETED", PercentDone: 100, Size: 1000},
+			{ID: 4, Name: "Gone quiet", Status: "COMPLETED", PercentDone: 100, Size: 1000},
+			{ID: 5, Name: "Fetching", Status: "DOWNLOADING", PercentDone: 40, Size: 1000},
+		},
+		contexts: map[int64]*download.TransferContext{4: quiet},
+		removal:  map[int64]bool{3: true},
+	}
+	s := newTestServer(src, &fakeAccount{})
+
+	want := map[float64]string{1: PhaseQueued, 2: PhaseQueued, 3: PhaseFailed, 4: PhaseHandover, 5: PhaseFetching}
+	_, body := get(t, s, "/api/v1/transfers")
+	for _, item := range body["transfers"].([]interface{}) {
+		view := item.(map[string]interface{})
+		id := view["id"].(float64)
+		if view["phase"] != want[id] {
+			t.Errorf("%v: phase = %v, want %s (the *arr is told %v)", view["name"], view["phase"], want[id],
+				view["reported_to_arr"].(map[string]interface{})["status_name"])
+		}
 	}
 }
 

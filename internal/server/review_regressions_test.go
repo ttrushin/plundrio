@@ -76,6 +76,8 @@ func TestRetriedTransferNeverFallsBack(t *testing.T) {
 
 	retry := download.NewTransferContext(7, 1, download.TransferLifecycleDownloading)
 	retry.SetTotalSize(1000)
+	retry.AddDownloadedBytes(100) // the retry could not resume and starts over
+	retry.MarkProgress(time.Now())
 	s.dlService.(*torrentAddDownloadService).contexts[7] = retry
 	after := getTorrent(t, s)
 	if got := after["percentDone"].(float64); got < before {
@@ -83,6 +85,41 @@ func TestRetriedTransferNeverFallsBack(t *testing.T) {
 	}
 	if left := after["leftUntilDone"].(int64); left > 1000-int64(before*1000)+1 {
 		t.Errorf("leftUntilDone %d disagrees with the held %.4f", left, before)
+	}
+	// A held figure is not movement: reported downloading with a frozen byte
+	// count is what Decluttarr strikes.
+	if after["status"] != trStatusDownloadWaiting {
+		t.Errorf("status = %v while held above the real count, want %d", after["status"], trStatusDownloadWaiting)
+	}
+
+	// The retry fails before a single byte: stopped, but not lower either,
+	// and still never complete.
+	failed := download.NewTransferContext(7, 1, download.TransferLifecycleFailed)
+	failed.SetTotalSize(1000)
+	s.dlService.(*torrentAddDownloadService).contexts[7] = failed
+	got := getTorrent(t, s)
+	if pct := got["percentDone"].(float64); pct < before || pct >= 1 {
+		t.Errorf("failed retry percentDone = %.4f, want at least %.4f and below 1", pct, before)
+	}
+	if left := got["leftUntilDone"].(int64); left < 1 {
+		t.Errorf("failed retry leftUntilDone = %d, want at least 1", left)
+	}
+}
+
+// A download whose bytes stopped arriving more than StallAfter ago is told
+// download-waiting: a frozen count reported as downloading is what
+// Decluttarr's remove_slow strikes.
+func TestNoBytesForAWhileIsWaiting(t *testing.T) {
+	ctx := download.NewTransferContext(1, 1, download.TransferLifecycleDownloading)
+	ctx.SetTotalSize(1000)
+	ctx.AddDownloadedBytes(400)
+	ctx.MarkProgress(time.Now().Add(-2 * download.StallAfter))
+
+	got := calculateProgress(progressInput{
+		PutioPercentDone: 100, PutioStatus: "COMPLETED", PutioSize: 1000, TransferCtx: ctx,
+	})
+	if got.Status != trStatusDownloadWaiting {
+		t.Errorf("status = %d after 2x StallAfter without a byte, want %d", got.Status, trStatusDownloadWaiting)
 	}
 }
 
