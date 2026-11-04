@@ -166,7 +166,17 @@ func calculateProgressWithContext(in progressInput) progressResult {
 		status = trStatusSeed
 
 	case download.TransferLifecycleFailed, download.TransferLifecycleCancelled:
+		// Stopped with zero bytes left reads as complete to Radarr and
+		// Sonarr, and the peak count can reach the full size when the very
+		// last write fails. Keep at least one byte outstanding; torrent-get
+		// also sets an error string, so the *arr shows a warning instead of
+		// importing.
 		status = trStatusStopped
+		if size := int64(in.PutioSize); size > 0 {
+			percentDone = math.Min(percentDone, 1-1/float64(size))
+		} else {
+			percentDone = math.Min(percentDone, fetchPhaseShare)
+		}
 
 	default:
 		// "Report downloading only when bytes are actually moving toward
@@ -187,12 +197,16 @@ func calculateProgressWithContext(in progressInput) progressResult {
 		// The test is "have bytes arrived recently", not "is the speed
 		// zero right now" -- an instantaneous zero between progress samples
 		// is normal on a healthy download and must not flap the status.
-		// A context that has NEVER received a byte has a zero timestamp.
+		// A context that has never had a byte arrive over the wire has a
+		// zero timestamp, WHATEVER its byte count: files found already on
+		// disk after a restart count toward the total, but they did not
+		// arrive, and the rest of the transfer may sit behind a busy pool
+		// for hours.
 		lastAt := ctx.GetLastProgress()
 		switch {
-		case lastAt.IsZero() && downloadedSize == 0:
+		case lastAt.IsZero():
 			status = trStatusDownloadWaiting
-		case !lastAt.IsZero() && time.Since(lastAt) > download.StallAfter:
+		case time.Since(lastAt) > download.StallAfter:
 			status = trStatusDownloadWaiting
 		default:
 			status = trStatusDownload

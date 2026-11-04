@@ -80,13 +80,20 @@ type Server struct {
 
 // New creates a web UI server. It does not listen until Start is called.
 func New(cfg *config.Config, client AccountClient, transfers TransferSource, reporter Reporter) *Server {
-	return &Server{
+	s := &Server{
 		cfg:       cfg,
 		client:    client,
 		transfers: transfers,
 		reporter:  reporter,
 		startedAt: time.Now(),
 	}
+	// Built here, not in Start, so Stop on another goroutine never races it.
+	s.srv = &http.Server{
+		Addr:              cfg.UIListenAddr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	return s
 }
 
 // Handler builds the route table. Exported so tests can exercise every
@@ -106,12 +113,6 @@ func (s *Server) Handler() http.Handler {
 
 // Start begins listening. It blocks until the server stops.
 func (s *Server) Start() error {
-	s.srv = &http.Server{
-		Addr:              s.cfg.UIListenAddr,
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
 	log.Info("webui").
 		Str("addr", s.cfg.UIListenAddr).
 		Msg("Starting status API and UI")

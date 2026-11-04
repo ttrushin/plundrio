@@ -405,6 +405,10 @@ func (m *Manager) downloadFile(state *DownloadState) error {
 				transferCtx.AddDownloadedBytes(finalDelta)
 				transferCtx.MarkProgress(time.Now())
 			}
+			// This file is done; its speed and ETA no longer describe
+			// anything. A sibling still downloading republishes its own
+			// on its next tick.
+			transferCtx.SetLocalProgress(0, time.Time{})
 
 			downloadedSize, transferTotal, _, _ := transferCtx.GetProgress()
 			log.Debug("download").

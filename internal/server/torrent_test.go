@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/elsbrock/go-putio"
 	"github.com/elsbrock/plundrio/internal/config"
@@ -319,6 +320,7 @@ func TestTorrentGetReportsCompletedTransfersAsRemovable(t *testing.T) {
 	copyingCtx := download.NewTransferContext(2, 1, download.TransferLifecycleDownloading)
 	copyingCtx.SetTotalSize(1000)
 	copyingCtx.AddDownloadedBytes(500)
+	copyingCtx.MarkProgress(time.Now())
 
 	downloadService := &torrentAddDownloadService{
 		transfers: []*putio.Transfer{

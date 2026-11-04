@@ -353,12 +353,8 @@ func derivePhase(t *putio.Transfer, ctx *download.TransferContext, hasCtx bool, 
 			// *arr is told can never disagree -- that divergence is what
 			// made The Gorge read "downloading, stalled" while Radarr was
 			// told "downloading" and put.io held every byte.
-			downloaded := ctx.GetReportedDownloaded()
 			lastAt := ctx.GetLastProgress()
-			if lastAt.IsZero() && downloaded == 0 {
-				return PhaseHandover
-			}
-			if !lastAt.IsZero() && time.Since(lastAt) > download.StallAfter {
+			if lastAt.IsZero() || time.Since(lastAt) > download.StallAfter {
 				return PhaseHandover
 			}
 			return PhaseDownloading

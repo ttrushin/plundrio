@@ -477,19 +477,30 @@ func (s *Server) torrentInfo(t *putio.Transfer, includeFiles bool) map[string]in
 	if transferCtx != nil {
 		if localErr := transferCtx.GetError(); localErr != nil {
 			errorString = localErr.Error()
+		} else if errorString == "" {
+			// A file failure records no error on the context. Say so, or a
+			// stopped transfer with an empty error string looks finished.
+			switch transferCtx.GetState() {
+			case download.TransferLifecycleFailed:
+				errorString = "local download failed; plundrio retries it on a later poll"
+			case download.TransferLifecycleCancelled:
+				errorString = "local download cancelled"
+			}
 		}
 	}
 	if errorString != "" {
 		errorCode = trErrorLocal
 	}
 
-	// Override ETA and rate with local values when available
+	// Override ETA and rate with local values while they are current. An
+	// ETA already in the past belongs to a download that has finished or
+	// stopped, and its speed with it.
 	if !prog.LocalETA.IsZero() {
 		if secsUntil := int64(time.Until(prog.LocalETA).Seconds()); secsUntil > 0 {
 			eta = secsUntil
-		}
-		if prog.LocalSpeed > 0 {
-			rateDownload = int(prog.LocalSpeed)
+			if prog.LocalSpeed > 0 {
+				rateDownload = int(prog.LocalSpeed)
+			}
 		}
 	}
 

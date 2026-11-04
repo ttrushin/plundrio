@@ -1,0 +1,84 @@
+package server
+
+import (
+	"testing"
+	"time"
+
+	"github.com/elsbrock/go-putio"
+	"github.com/elsbrock/plundrio/internal/download"
+)
+
+// A restart finds some of a pack's files already on disk and counts them,
+// but no byte has crossed the wire in this context, and the rest may wait
+// hours for a worker. Reporting "downloading" with a frozen byte count is
+// what Decluttarr's remove_slow strikes.
+func TestFilesAlreadyOnDiskAreNotProgress(t *testing.T) {
+	ctx := download.NewTransferContext(1, 6, download.TransferLifecycleDownloading)
+	ctx.SetTotalSize(6000)
+	ctx.AddDownloadedBytes(4000) // found on disk, never downloaded here
+
+	got := calculateProgress(progressInput{
+		PutioPercentDone: 100, PutioStatus: "COMPLETED", PutioSize: 6000, TransferCtx: ctx,
+	})
+	if got.Status != trStatusDownloadWaiting {
+		t.Errorf("status = %d, want %d (download-waiting) until a byte arrives", got.Status, trStatusDownloadWaiting)
+	}
+
+	ctx.MarkProgress(time.Now())
+	got = calculateProgress(progressInput{
+		PutioPercentDone: 100, PutioStatus: "COMPLETED", PutioSize: 6000, TransferCtx: ctx,
+	})
+	if got.Status != trStatusDownload {
+		t.Errorf("status = %d after bytes arrived, want %d (downloading)", got.Status, trStatusDownload)
+	}
+}
+
+// A transfer whose very last write failed has a peak count equal to its size.
+// Stopped, nothing left and no error is what Radarr and Sonarr import as
+// complete, so a failed transfer must never look like that.
+func TestFailedTransferNeverLooksComplete(t *testing.T) {
+	for _, state := range []download.TransferLifecycleState{
+		download.TransferLifecycleFailed,
+		download.TransferLifecycleCancelled,
+	} {
+		ctx := download.NewTransferContext(7, 1, state)
+		ctx.SetTotalSize(1000)
+		ctx.AddDownloadedBytes(1000)
+		ctx.AddDownloadedBytes(-1000) // the failed attempt rolled back; the peak stays
+
+		got := calculateProgress(progressInput{
+			PutioPercentDone: 100, PutioStatus: "COMPLETED", PutioSize: 1000, TransferCtx: ctx,
+		})
+		if got.LeftUntilDone < 1 || got.PercentDone >= 1 {
+			t.Errorf("%s: left=%d pct=%.4f; a failed transfer reads as complete", state, got.LeftUntilDone, got.PercentDone)
+		}
+		assertFieldsAgree(t, 1000, got)
+
+		tr := getTorrent(t, serverWithContext(t, ctx))
+		if tr["errorString"] == "" || tr["error"] != trErrorLocal {
+			t.Errorf("%s: error=%v errorString=%q; the *arr must see a warning", state, tr["error"], tr["errorString"])
+		}
+		if tr["isFinished"] != false {
+			t.Errorf("%s: isFinished = %v", state, tr["isFinished"])
+		}
+	}
+}
+
+// An ETA already in the past belongs to a download that has stopped; its
+// speed must not keep being reported.
+func TestPastETADoesNotCarryItsSpeed(t *testing.T) {
+	ctx := download.NewTransferContext(7, 1, download.TransferLifecycleDownloading)
+	ctx.SetTotalSize(1000)
+	ctx.AddDownloadedBytes(500)
+	ctx.MarkProgress(time.Now())
+	ctx.SetLocalProgress(123456, time.Now().Add(-time.Minute))
+
+	s := serverWithContext(t, ctx)
+	s.dlService.(*torrentAddDownloadService).transfers[0] = &putio.Transfer{
+		ID: 7, Hash: "abc", Name: "test-show", Status: "COMPLETED", PercentDone: 100, Size: 1000,
+	}
+	tr := getTorrent(t, s)
+	if tr["rateDownload"] == 123456 {
+		t.Error("a stale local speed was reported to the *arr")
+	}
+}

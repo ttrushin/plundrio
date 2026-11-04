@@ -123,6 +123,55 @@ func TestFailedAttemptKeepsReportedPeakAndClearsSpeed(t *testing.T) {
 	}
 }
 
+// TestSpeedFallsToZeroWhileNothingArrives: the monitor publishes speed on
+// every tick, so a download that stops receiving reports zero, not its last
+// good speed. A short window makes "zero" reachable inside a test.
+func TestSpeedFallsToZeroWhileNothingArrives(t *testing.T) {
+	const size = 1 << 20
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(size))
+		w.WriteHeader(http.StatusOK)
+		writeSlowly(w, size/2)
+		time.Sleep(60 * tickInterval) // go quiet, then hang up short
+	}))
+	defer srv.Close()
+
+	m := newDownloadManager(t, srv.URL)
+	transferCtx := startTransfer(t, m, size)
+
+	state := newDownloadState(1, 10, "movie.mkv")
+	state.rate = &rateWindow{duration: 10 * tickInterval}
+	if err := m.downloadFile(state); err == nil {
+		t.Fatal("expected the truncated download to fail")
+	}
+	requireProgressWasReported(t, state)
+	if speed, _ := transferCtx.GetLocalProgress(); speed != 0 {
+		t.Errorf("speed = %.0f B/s after a long silence; the last good speed was kept", speed)
+	}
+}
+
+// TestFinishedFileClearsSpeed: once a file is done its speed and ETA describe
+// nothing, and must not go on being reported.
+func TestFinishedFileClearsSpeed(t *testing.T) {
+	const size = 1 << 20
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(size))
+		w.WriteHeader(http.StatusOK)
+		writeSlowly(w, size)
+	}))
+	defer srv.Close()
+
+	m := newDownloadManager(t, srv.URL)
+	transferCtx := startTransfer(t, m, size)
+
+	if err := m.downloadFile(newDownloadState(1, 10, "movie.mkv")); err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+	if speed, eta := transferCtx.GetLocalProgress(); speed != 0 || !eta.IsZero() {
+		t.Errorf("speed %.0f and ETA %v survive a finished file", speed, eta)
+	}
+}
+
 // TestStalledNeedsElapsedTimeNotZeroSpeed: a context with no bytes yet is not
 // stalled until StallAfter has passed, and one whose bytes are all in is
 // never stalled.
