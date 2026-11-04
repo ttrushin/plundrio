@@ -609,8 +609,10 @@ func (s *Server) torrentInfo(t *putio.Transfer, includeFiles bool) map[string]in
 // A held figure is not movement, so a transfer held above what it really has
 // is reported download-waiting, never downloading: Decluttarr strikes a
 // "downloading" item whose byte count stands still. A stopped transfer is
-// held too, below 100% and with a byte left, but does not raise the mark; a
-// finished one is already at 100%.
+// held too, below 100% and with a byte left, and raises the mark: a failed
+// transfer's own peak can pass the last in-progress figure, and its retry
+// must not fall below what the failure showed. Its figure is under 100%, so
+// a held retry still never reads complete. A finished one is already at 100%.
 func (s *Server) holdReportedHigh(t *putio.Transfer, prog progressResult) progressResult {
 	var high float64
 	if v, ok := s.reportedHigh.Load(t.ID); ok {
@@ -629,6 +631,8 @@ func (s *Server) holdReportedHigh(t *putio.Transfer, prog progressResult) progre
 		if size := int64(t.Size); size > 0 && high > prog.PercentDone {
 			prog.PercentDone = math.Min(high, 1-1/float64(size))
 			prog.LeftUntilDone = max(deriveLeftUntilDone(size, prog.PercentDone), 1)
+		} else if prog.PercentDone > high {
+			s.reportedHigh.Store(t.ID, prog.PercentDone)
 		}
 	}
 	return prog

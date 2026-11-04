@@ -193,3 +193,34 @@ func TestReportedHighIsForgotten(t *testing.T) {
 		t.Error("the held figure of a transfer no longer listed was kept")
 	}
 }
+
+// A pack's file fails while its sibling finishes, so the failed transfer's
+// own peak passes the last in-progress figure. The retry, with a new context
+// that counts only the finished sibling, must not fall below what the
+// failure showed, nor read as complete.
+func TestRetryAfterFailureNeverFallsBelowTheFailure(t *testing.T) {
+	downloading := download.NewTransferContext(7, 2, download.TransferLifecycleDownloading)
+	downloading.SetTotalSize(1000)
+	downloading.AddDownloadedBytes(500)
+	downloading.MarkProgress(time.Now())
+	s := serverWithContext(t, downloading)
+	getTorrent(t, s)
+
+	failed := download.NewTransferContext(7, 2, download.TransferLifecycleFailed)
+	failed.SetTotalSize(1000)
+	failed.AddDownloadedBytes(950)
+	s.dlService.(*torrentAddDownloadService).contexts[7] = failed
+	atFailure := getTorrent(t, s)["percentDone"].(float64)
+
+	retry := download.NewTransferContext(7, 2, download.TransferLifecycleDownloading)
+	retry.SetTotalSize(1000)
+	retry.AddDownloadedBytes(500) // only the finished sibling counts again
+	s.dlService.(*torrentAddDownloadService).contexts[7] = retry
+	got := getTorrent(t, s)
+	if pct := got["percentDone"].(float64); pct < atFailure || pct >= 1 {
+		t.Errorf("retry percentDone = %.4f, want at least the failure's %.4f and below 1", pct, atFailure)
+	}
+	if got["status"] != trStatusDownloadWaiting {
+		t.Errorf("status = %v while held, want %d", got["status"], trStatusDownloadWaiting)
+	}
+}
