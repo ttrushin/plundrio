@@ -3,7 +3,6 @@ package download
 import (
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/elsbrock/plundrio/internal/log"
 )
@@ -42,7 +41,6 @@ func (tc *TransferCoordinator) InitiateTransfer(id int64, name string, fileID in
 		FileID:     fileID,
 		TotalFiles: int32(totalFiles),
 		state:      TransferLifecycleInitial,
-		createdAt:  time.Now(),
 	}
 	tc.transfers.Store(id, ctx)
 

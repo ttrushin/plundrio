@@ -66,6 +66,12 @@ type Server struct {
 	// logged that the keep-seeding time limit passed. torrent-get runs often, so
 	// this map keeps the log to one line per transfer.
 	seedingTimeoutLogged sync.Map
+
+	// reportedHigh holds, per transfer ID, the highest percentDone torrent-get
+	// has reported while the transfer was in progress (float64). A failed
+	// transfer that is processed again gets a new context without the old
+	// count, and what the *arr is shown must not fall back meanwhile.
+	reportedHigh sync.Map
 }
 
 // New creates a new RPC server

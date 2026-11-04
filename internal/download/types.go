@@ -87,10 +87,6 @@ type TransferContext struct {
 	FileID     int64
 	TotalFiles int32
 
-	// createdAt is when the context was made, used as the stall baseline
-	// before any bytes have arrived.
-	createdAt time.Time
-
 	// Mutable fields — access only via methods or under mu from same package.
 	completedFiles int32
 	failedFiles    int32
@@ -109,10 +105,15 @@ type TransferContext struct {
 	// zero speed alone cannot tell "stalled" from "just started", because the
 	// rate window needs a moment of history before it can report anything.
 	lastProgressAt time.Time
-	state          TransferLifecycleState
-	err            error
-	review         *transferReview // original identity retained if durable publication fails
-	mu             sync.RWMutex
+	// workers is how many of this transfer's files a worker is downloading
+	// right now, and workingSince when that count last rose from zero. A
+	// transfer whose files only wait in the queue is not stalled.
+	workers      int32
+	workingSince time.Time
+	state        TransferLifecycleState
+	err          error
+	review       *transferReview // original identity retained if durable publication fails
+	mu           sync.RWMutex
 }
 
 // NewTransferContext creates a TransferContext for use in tests or cross-package setup.
@@ -121,7 +122,6 @@ func NewTransferContext(id int64, totalFiles int32, state TransferLifecycleState
 		ID:         id,
 		TotalFiles: totalFiles,
 		state:      state,
-		createdAt:  time.Now(),
 	}
 }
 
@@ -172,29 +172,52 @@ func (tc *TransferContext) GetReportedDownloaded() int64 {
 	return v
 }
 
-// IsStalled reports whether a transfer is downloading but has received no
-// bytes for longer than StallAfter.
+// BeginFile records that a worker started downloading one of this
+// transfer's files. Pair every call with EndFile.
+func (tc *TransferContext) BeginFile(at time.Time) {
+	tc.mu.Lock()
+	if tc.workers == 0 {
+		tc.workingSince = at
+	}
+	tc.workers++
+	tc.mu.Unlock()
+}
+
+// EndFile records that a worker stopped downloading one of this transfer's
+// files, however the attempt ended.
+func (tc *TransferContext) EndFile() {
+	tc.mu.Lock()
+	if tc.workers > 0 {
+		tc.workers--
+	}
+	tc.mu.Unlock()
+}
+
+// IsStalled reports whether a worker is downloading one of this transfer's
+// files and no byte has arrived for longer than StallAfter, measured from the
+// later of that worker starting and the last byte.
 //
 // Deliberately NOT "speed == 0": the sliding rate window reports zero for the
 // first moments of every download, before it has enough history to measure, so
 // a speed test alone would flag every healthy download the instant it started.
-// Elapsed time since real progress is the honest question.
+// And deliberately not "no bytes lately" alone: a transfer whose files wait in
+// the queue for a free worker is waiting, not stalled, and calling it stalled
+// raises an alarm for an ordinary wait.
 func (tc *TransferContext) IsStalled() bool {
 	tc.mu.RLock()
 	defer tc.mu.RUnlock()
 
-	if tc.state != TransferLifecycleDownloading {
+	if tc.state != TransferLifecycleDownloading || tc.workers == 0 {
 		return false
 	}
 	if tc.totalSize > 0 && tc.downloadedSize >= tc.totalSize {
 		return false
 	}
-	if tc.lastProgressAt.IsZero() {
-		// Nothing has arrived yet. Give it the same grace as any other gap,
-		// measured from when the context was created.
-		return time.Since(tc.createdAt) > StallAfter
+	since := tc.workingSince
+	if tc.lastProgressAt.After(since) {
+		since = tc.lastProgressAt
 	}
-	return time.Since(tc.lastProgressAt) > StallAfter
+	return time.Since(since) > StallAfter
 }
 
 // SetLocalProgress sets the local download speed and ETA under one lock.

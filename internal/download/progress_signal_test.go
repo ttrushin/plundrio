@@ -172,32 +172,80 @@ func TestFinishedFileClearsSpeed(t *testing.T) {
 	}
 }
 
-// TestStalledNeedsElapsedTimeNotZeroSpeed: a context with no bytes yet is not
-// stalled until StallAfter has passed, and one whose bytes are all in is
-// never stalled.
-func TestStalledNeedsElapsedTimeNotZeroSpeed(t *testing.T) {
-	fresh := NewTransferContext(1, 1, TransferLifecycleDownloading)
-	fresh.SetTotalSize(100)
-	if fresh.IsStalled() {
-		t.Error("a context created just now is stalled")
+// TestStalledMeansAWorkerHearsNothing: a transfer is stalled only when a
+// worker holds one of its files and nothing has arrived for StallAfter. One
+// that waits in the queue for a free worker is waiting, however long, and one
+// whose bytes are all in is never stalled.
+func TestStalledMeansAWorkerHearsNothing(t *testing.T) {
+	long := time.Now().Add(-2 * StallAfter)
+
+	queued := NewTransferContext(1, 1, TransferLifecycleDownloading)
+	queued.SetTotalSize(100)
+	queued.MarkProgress(long)
+	if queued.IsStalled() {
+		t.Error("a transfer waiting for a worker is stalled")
 	}
 
-	old := NewTransferContext(1, 1, TransferLifecycleDownloading)
-	old.SetTotalSize(100)
-	old.createdAt = time.Now().Add(-2 * StallAfter)
-	if !old.IsStalled() {
-		t.Error("no byte in twice StallAfter, yet not stalled")
+	silent := NewTransferContext(1, 1, TransferLifecycleDownloading)
+	silent.SetTotalSize(100)
+	silent.BeginFile(long)
+	if !silent.IsStalled() {
+		t.Error("a worker heard nothing for twice StallAfter, yet not stalled")
 	}
-	old.MarkProgress(time.Now())
-	if old.IsStalled() {
+	silent.MarkProgress(time.Now())
+	if silent.IsStalled() {
 		t.Error("bytes just arrived, yet stalled")
+	}
+
+	fresh := NewTransferContext(1, 1, TransferLifecycleDownloading)
+	fresh.SetTotalSize(100)
+	fresh.MarkProgress(long)
+	fresh.BeginFile(time.Now())
+	if fresh.IsStalled() {
+		t.Error("a worker that just started is stalled because of an old gap")
+	}
+
+	ended := NewTransferContext(1, 1, TransferLifecycleDownloading)
+	ended.SetTotalSize(100)
+	ended.BeginFile(long)
+	ended.EndFile()
+	if ended.IsStalled() {
+		t.Error("no worker holds a file any more, yet stalled")
 	}
 
 	done := NewTransferContext(1, 1, TransferLifecycleDownloading)
 	done.SetTotalSize(100)
 	done.AddDownloadedBytes(100)
-	done.createdAt = time.Now().Add(-2 * StallAfter)
+	done.BeginFile(long)
 	if done.IsStalled() {
 		t.Error("every byte is in, yet stalled")
+	}
+}
+
+// TestDownloadHoldsAWorker: while downloadFile runs it counts as a worker on
+// the transfer, and not after, whatever the outcome.
+func TestDownloadHoldsAWorker(t *testing.T) {
+	const size = 1 << 20
+	srv := httptest.NewServer(serveThenTruncate(size))
+	defer srv.Close()
+
+	m := newDownloadManager(t, srv.URL)
+	transferCtx := startTransfer(t, m, size)
+
+	during := make(chan bool, 1)
+	go func() {
+		time.Sleep(5 * tickInterval)
+		transferCtx.mu.RLock()
+		during <- transferCtx.workers == 1
+		transferCtx.mu.RUnlock()
+	}()
+	_ = m.downloadFile(newDownloadState(1, 10, "movie.mkv"))
+	if !<-during {
+		t.Error("no worker was counted while the file downloaded")
+	}
+	transferCtx.mu.RLock()
+	defer transferCtx.mu.RUnlock()
+	if transferCtx.workers != 0 {
+		t.Errorf("workers = %d after the download returned, want 0", transferCtx.workers)
 	}
 }

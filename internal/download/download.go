@@ -283,6 +283,13 @@ func (m *Manager) downloadFile(state *DownloadState) error {
 	ctx, cancel := context.WithCancelCause(m.Context())
 	defer cancel(nil)
 
+	// A worker now holds this file, which is what makes silence a stall
+	// rather than a wait for a free worker.
+	if transferCtx, exists := m.coordinator.GetTransferContext(state.TransferID); exists {
+		transferCtx.BeginFile(time.Now())
+		defer transferCtx.EndFile()
+	}
+
 	// Get download URL
 	url, err := m.client.GetDownloadURL(ctx, state.FileID)
 	if err != nil {

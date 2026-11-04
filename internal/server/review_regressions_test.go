@@ -64,6 +64,28 @@ func TestFailedTransferNeverLooksComplete(t *testing.T) {
 	}
 }
 
+// A failed transfer that is processed again starts a new context without the
+// old count. What the *arr is shown must not fall back while it waits.
+func TestRetriedTransferNeverFallsBack(t *testing.T) {
+	first := download.NewTransferContext(7, 1, download.TransferLifecycleDownloading)
+	first.SetTotalSize(1000)
+	first.AddDownloadedBytes(900)
+	first.MarkProgress(time.Now())
+	s := serverWithContext(t, first)
+	before := getTorrent(t, s)["percentDone"].(float64)
+
+	retry := download.NewTransferContext(7, 1, download.TransferLifecycleDownloading)
+	retry.SetTotalSize(1000)
+	s.dlService.(*torrentAddDownloadService).contexts[7] = retry
+	after := getTorrent(t, s)
+	if got := after["percentDone"].(float64); got < before {
+		t.Errorf("percentDone fell from %.4f to %.4f on retry", before, got)
+	}
+	if left := after["leftUntilDone"].(int64); left > 1000-int64(before*1000)+1 {
+		t.Errorf("leftUntilDone %d disagrees with the held %.4f", left, before)
+	}
+}
+
 // An ETA already in the past belongs to a download that has stopped; its
 // speed must not keep being reported.
 func TestPastETADoesNotCarryItsSpeed(t *testing.T) {

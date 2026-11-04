@@ -95,6 +95,82 @@ func localCtx(state download.TransferLifecycleState, total, downloaded int64) *d
 	return ctx
 }
 
+// TestStalledCountsOnlyAWorkerHearingNothing: the outside watcher alerts on
+// health's stalled count, so it must count a worker that hears nothing and
+// never a transfer that only waits for a free worker.
+func TestStalledCountsOnlyAWorkerHearingNothing(t *testing.T) {
+	long := time.Now().Add(-2 * download.StallAfter)
+
+	waiting := download.NewTransferContext(1, 2, download.TransferLifecycleDownloading)
+	waiting.SetTotalSize(2000)
+	waiting.AddDownloadedBytes(1000)
+	waiting.MarkProgress(long)
+
+	silent := download.NewTransferContext(2, 1, download.TransferLifecycleDownloading)
+	silent.SetTotalSize(2000)
+	silent.BeginFile(long)
+
+	src := &fakeSource{
+		transfers: []*putio.Transfer{
+			{ID: 1, Name: "Waiting", Status: "COMPLETED", PercentDone: 100, Size: 2000},
+			{ID: 2, Name: "Silent", Status: "COMPLETED", PercentDone: 100, Size: 2000},
+		},
+		contexts: map[int64]*download.TransferContext{1: waiting, 2: silent},
+	}
+	s := newTestServer(src, &fakeAccount{})
+
+	_, health := get(t, s, "/api/v1/health")
+	if health["stalled"].(float64) != 1 {
+		t.Errorf("health stalled = %v, want 1 (the silent worker only)", health["stalled"])
+	}
+	_, body := get(t, s, "/api/v1/transfers/1")
+	if body["local"].(map[string]interface{})["stalled"].(bool) {
+		t.Error("a transfer waiting for a worker is reported stalled")
+	}
+}
+
+// TestFilesAlreadyOnDiskAreHandover: files counted from disk after a restart
+// did not arrive now, so until a byte does the phase is handover, matching
+// the download-waiting status the *arr is told.
+func TestFilesAlreadyOnDiskAreHandover(t *testing.T) {
+	ctx := download.NewTransferContext(1, 3, download.TransferLifecycleDownloading)
+	ctx.SetTotalSize(3000)
+	ctx.AddDownloadedBytes(2000)
+	src := &fakeSource{
+		transfers: []*putio.Transfer{{ID: 1, Name: "Pack", Status: "COMPLETED", PercentDone: 100, Size: 3000}},
+		contexts:  map[int64]*download.TransferContext{1: ctx},
+	}
+	s := newTestServer(src, &fakeAccount{})
+
+	_, body := get(t, s, "/api/v1/transfers/1")
+	if body["phase"] != PhaseHandover {
+		t.Errorf("phase = %v, want %s", body["phase"], PhaseHandover)
+	}
+	if got := body["reported_to_arr"].(map[string]interface{})["status_name"]; got != "queued" {
+		t.Errorf("the *arr is told %v, want queued", got)
+	}
+}
+
+// TestStopDoesNotRaceStart: main stops the UI from another goroutine than the
+// one serving it, possibly before it has started. Meaningful under -race.
+func TestStopDoesNotRaceStart(t *testing.T) {
+	cfg := &config.Config{TargetDir: "/downloads", UIListenAddr: "127.0.0.1:0"}
+	src := &fakeSource{}
+	s := New(cfg, &fakeAccount{}, src, server.New(cfg, nil, src))
+
+	done := make(chan error, 1)
+	go func() { done <- s.Start() }()
+	s.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Start returned %v after Stop", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after Stop")
+	}
+}
+
 // TestReviewHoldIsItsOwnPhase: a transfer whose put.io source vanished with no
 // proof of a local copy needs a person. It must not read as failed, done or
 // downloading, in the API or in what the *arr is told.

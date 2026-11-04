@@ -381,6 +381,7 @@ func (s *Server) handleTorrentGet(_ context.Context, args json.RawMessage) (inte
 
 	transfers := s.dlService.GetTransfers()
 	s.pruneSeedingTimeoutLog(transfers)
+	s.pruneReportedHigh(transfers)
 	if transfers == nil {
 		return map[string]interface{}{
 			"torrents": []map[string]interface{}{},
@@ -447,13 +448,13 @@ func (s *Server) torrentInfo(t *putio.Transfer, includeFiles bool) map[string]in
 	}
 
 	// Calculate combined progress
-	prog := calculateProgress(progressInput{
+	prog := s.holdReportedHigh(t, calculateProgress(progressInput{
 		PutioPercentDone: t.PercentDone,
 		PutioStatus:      t.Status,
 		PutioSize:        t.Size,
 		PutioDownloaded:  t.Downloaded,
 		TransferCtx:      transferCtx,
-	})
+	}))
 
 	percentDone := prog.PercentDone
 	status := prog.Status
@@ -597,6 +598,39 @@ func (s *Server) torrentInfo(t *putio.Transfer, includeFiles bool) map[string]in
 		}
 	}
 	return torrentInfo
+}
+
+// holdReportedHigh keeps an in-progress transfer's reported progress from
+// falling. The context already reports its own peak; this covers the gap a
+// failed transfer leaves when it is processed again with a new context. Only
+// download-waiting and downloading are held: a stopped transfer carries its
+// own values and an error, and a finished one is already at 100%.
+func (s *Server) holdReportedHigh(t *putio.Transfer, prog progressResult) progressResult {
+	if prog.Status != trStatusDownload && prog.Status != trStatusDownloadWaiting {
+		return prog
+	}
+	if v, ok := s.reportedHigh.Load(t.ID); ok {
+		if high := v.(float64); high > prog.PercentDone {
+			prog.PercentDone = high
+			prog.LeftUntilDone = deriveLeftUntilDone(int64(t.Size), high)
+		}
+	}
+	s.reportedHigh.Store(t.ID, prog.PercentDone)
+	return prog
+}
+
+// pruneReportedHigh forgets transfers that are no longer listed.
+func (s *Server) pruneReportedHigh(transfers []*putio.Transfer) {
+	current := make(map[int64]struct{}, len(transfers))
+	for _, t := range transfers {
+		current[t.ID] = struct{}{}
+	}
+	s.reportedHigh.Range(func(key, _ any) bool {
+		if _, ok := current[key.(int64)]; !ok {
+			s.reportedHigh.Delete(key)
+		}
+		return true
+	})
 }
 
 type transmissionFile struct {
@@ -800,6 +834,7 @@ func (s *Server) handleTorrentRemove(ctx context.Context, args json.RawMessage) 
 		s.dlService.RemoveCategory(transfer.ID)
 		s.dlService.RemoveTransfer(transfer.ID)
 		s.seedingTimeoutLogged.Delete(transfer.ID)
+		s.reportedHigh.Delete(transfer.ID)
 	}
 
 	if err := errors.Join(removalErrors...); err != nil {
